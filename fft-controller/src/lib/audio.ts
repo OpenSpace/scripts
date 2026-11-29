@@ -6,7 +6,7 @@
  *  1. `startDevice(deviceId)` — capture an *input* device that mirrors the
  *     output, e.g. Windows "Stereo Mix" (or a loopback device). Select it in
  *     the device dropdown.
- *  2. `startSystem()` — `getDisplayMedia({ video: false, audio: true })`.
+ *  2. `startSystem()` — `getDisplayMedia({ video, audio })`, video dropped.
  *     Chrome/Edge show the screen picker; choose "Entire screen" to capture
  *     all system audio (or a specific window to capture only that window's
  *     audio). Works on systems without Stereo Mix.
@@ -60,18 +60,34 @@ export class AudioCapture {
   /** Capture system audio via the screen-picker (audio only). */
   async startSystem(): Promise<void> {
     this.stop();
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: false,
+    // Browsers reject audio-only `getDisplayMedia` (`video: false` throws
+    // `NotSupportedError`), so we request video as well and discard the video
+    // track immediately. `systemAudio: 'include'` is a Chromium hint to offer
+    // the "Share system audio" checkbox for whole-screen captures.
+    const options: DisplayMediaStreamOptions & { systemAudio?: 'include' | 'exclude' } = {
+      video: { frameRate: 1 },
       audio: {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false
-      }
+      },
+      systemAudio: 'include'
+    };
+    const stream = await navigator.mediaDevices.getDisplayMedia(options);
+    stream.getVideoTracks().forEach((t) => {
+      t.stop();
+      stream.removeTrack(t);
     });
+
     const track = stream.getAudioTracks()[0];
-    if (track) {
-      track.addEventListener('ended', this.handleTrackEnded);
+    if (!track) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new Error(
+        'No audio track was shared. In the picker, choose "Entire screen" (or a tab) and ' +
+          'enable "Share system audio" / "Share tab audio".'
+      );
     }
+    track.addEventListener('ended', this.handleTrackEnded);
     this.attach(stream);
   }
 

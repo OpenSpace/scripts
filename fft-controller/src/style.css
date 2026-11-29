@@ -260,6 +260,8 @@ code {
   width: 100%;
   height: 220px;
   display: block;
+  /* Let pointer drags on band overlays work on touch screens too */
+  touch-action: none;
   background: var(--input-bg);
   border: 1px solid var(--input-border);
   border-radius: 8px;

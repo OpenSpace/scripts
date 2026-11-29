@@ -1,3 +1,5 @@
+import { DEFAULT_CURVE_STEEPNESS, type MappingCurve } from './types';
+
 /**
  * FFT band helpers. The spectrum data comes from a Web Audio `AnalyserNode`
  * (an FFT internally), so this module only maps bins to frequency bands.
@@ -40,8 +42,30 @@ export function bandEnergy(
   return sum / ((i1 - i0 + 1) * 255);
 }
 
-/** Clamp `norm` to 0..1 and map it linearly onto [min, max]. */
-export function mapToRange(norm: number, min: number, max: number): number {
-  const t = Math.min(1, Math.max(0, norm));
+/**
+ * Shape a normalized intensity `t` (0..1) with the exponential curve
+ * `(e^(k*t) - 1) / (e^k - 1)`. The result is still 0..1 with f(0) = 0 and
+ * f(1) = 1; `k > 0` bends it down (quiet parts compressed, loud parts
+ * expanded), `k < 0` bends it up, and `k = 0` is linear.
+ */
+export function exponentialCurve(t: number, k: number): number {
+  if (Math.abs(k) < 1e-6) {
+    return t;
+  }
+  return Math.expm1(k * t) / Math.expm1(k);
+}
+
+/** Clamp `norm` to 0..1, apply the curve and map the result onto [min, max]. */
+export function mapToRange(
+  norm: number,
+  min: number,
+  max: number,
+  curve: MappingCurve = 'linear',
+  steepness: number = DEFAULT_CURVE_STEEPNESS
+): number {
+  let t = Math.min(1, Math.max(0, norm));
+  if (curve === 'exponential') {
+    t = exponentialCurve(t, steepness);
+  }
   return min + t * (max - min);
 }

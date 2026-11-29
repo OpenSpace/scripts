@@ -7,11 +7,13 @@ import type { BandMapping } from '../lib/types';
 /** Per-band state for one update frame. */
 export interface BandState {
   id: string;
-  /** Raw normalized band energy, 0..1 */
+  /** Raw normalized band energy of the current FFT frame, 0..1 */
   energy: number;
-  /** Smoothed band energy, 0..1 */
+  /** Mean of `energy` over the averaging window, 0..1 */
+  averaged: number;
+  /** Averaged energy after exponential smoothing ("Response"), 0..1 */
   smoothed: number;
-  /** Mapped property value (min + smoothed * (max - min)) */
+  /** Property value sent: `smoothed` shaped by the curve, mapped onto [min, max], times `factor` */
   value: number;
 }
 
@@ -53,15 +55,27 @@ interface EngineOptions {
   updateRateHz: number;
   /** 0..1 — 1 means no smoothing, 0 means very slow response */
   smoothing: number;
+  /**
+   * Length (ms) of the moving-average window applied to each band's energy
+   * before smoothing. 0 disables it; each FFT frame already covers
+   * `fftSize / sampleRate` seconds (~170 ms at 48 kHz).
+   */
+  windowMs: number;
   /** Shared mutable state, written every frame */
   stateRef: { current: EngineState };
   /** Master switch: only capture/send while true */
   enabled: boolean;
 }
 
+/** One per-frame band energy sample, kept for the averaging window. */
+interface EnergySample {
+  t: number;
+  e: number;
+}
+
 /**
  * The core loop: every animation frame read the FFT, compute each band's
- * energy, smooth it, map it to [min, max] and (throttled to `updateRateHz`)
+ * energy, average it over the last `windowMs`, smooth it, map it to [min, max] and (throttled to `updateRateHz`)
  * push all values to OpenSpace in one batched Lua script.
  */
 export function useFftEngine(opts: EngineOptions): void {
@@ -73,6 +87,8 @@ export function useFftEngine(opts: EngineOptions): void {
 
   // Per-band smoothed energy, persisted across frames.
   const smoothRef = useRef(new Map<string, number>());
+  // Per-band history of recent energies for the averaging window, oldest first.
+  const historyRef = useRef(new Map<string, EnergySample[]>());
 
   useEffect(() => {
     let raf = 0;
@@ -100,15 +116,36 @@ export function useFftEngine(opts: EngineOptions): void {
           ? bandEnergy(freqData, state.sampleRate, state.fftSize, m.lowHz, m.highHz)
           : 0;
 
+        // Moving average over the last `windowMs` (always includes this frame).
+        let history = historyRef.current.get(m.id);
+        if (!history) {
+          history = [];
+          historyRef.current.set(m.id, history);
+        }
+        history.push({ t: now, e: energy });
+        const cutoff = now - Math.max(0, cfg.windowMs);
+        let drop = 0;
+        while (drop < history.length - 1 && history[drop].t < cutoff) {
+          drop++;
+        }
+        if (drop > 0) {
+          history.splice(0, drop);
+        }
+        let sum = 0;
+        for (const sample of history) {
+          sum += sample.e;
+        }
+        const averaged = sum / history.length;
+
         // Exponential moving average; tau in [20 ms, 320 ms].
         const tau = 0.02 + (1 - cfg.smoothing) * 0.3;
         const alpha = 1 - Math.exp(-dt / tau);
-        const prev = smoothRef.current.get(m.id) ?? energy;
-        const smoothed = prev + (energy - prev) * alpha;
+        const prev = smoothRef.current.get(m.id) ?? averaged;
+        const smoothed = prev + (averaged - prev) * alpha;
         smoothRef.current.set(m.id, smoothed);
 
-        const value = mapToRange(smoothed, m.min, m.max);
-        bands.push({ id: m.id, energy, smoothed, value });
+        const value = mapToRange(smoothed, m.min, m.max, m.curve, m.steepness) * (m.factor ?? 1);
+        bands.push({ id: m.id, energy, averaged, smoothed, value });
 
         if (m.enabled && m.property.length > 0 && cfg.enabled && client.status === 'connected') {
           entries.push({ property: m.property, value });
@@ -116,6 +153,17 @@ export function useFftEngine(opts: EngineOptions): void {
       }
 
       state.bands = bands;
+
+      // Forget state of mappings that were removed.
+      if (historyRef.current.size > cfg.mappings.length) {
+        const ids = new Set(cfg.mappings.map((m) => m.id));
+        for (const id of historyRef.current.keys()) {
+          if (!ids.has(id)) {
+            historyRef.current.delete(id);
+            smoothRef.current.delete(id);
+          }
+        }
+      }
 
       const intervalMs = 1000 / Math.max(1, cfg.updateRateHz);
       if (entries.length > 0 && now - state.lastSendAt >= intervalMs) {

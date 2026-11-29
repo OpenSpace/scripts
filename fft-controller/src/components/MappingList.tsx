@@ -1,5 +1,10 @@
 import { useLiveBandValue, type EngineState } from '../hooks/useFftEngine';
-import { BAND_COLORS, type BandMapping } from '../lib/types';
+import {
+  BAND_COLORS,
+  DEFAULT_CURVE_STEEPNESS,
+  type BandMapping,
+  type MappingCurve
+} from '../lib/types';
 
 interface Props {
   mappings: BandMapping[];
@@ -25,7 +30,10 @@ export function MappingList({ mappings, stateRef, onChange, onBrowse }: Props): 
       lowHz: 100,
       highHz: 1000,
       min: 0,
-      max: 1
+      max: 1,
+      curve: 'linear',
+      steepness: DEFAULT_CURVE_STEEPNESS,
+      factor: 1
     };
     onChange([...mappings, mapping]);
   };
@@ -131,6 +139,45 @@ function MappingRow({ mapping, color, stateRef, onUpdate, onRemove, onBrowse }: 
             step="any"
             value={mapping.max}
             onChange={(e) => onUpdate({ max: num(e.target.value) })}
+          />
+        </label>
+        <label>
+          Curve
+          <select
+            value={mapping.curve ?? 'linear'}
+            onChange={(e) => onUpdate({ curve: e.target.value as MappingCurve })}
+            title="How band intensity is mapped onto the Min..Max range"
+          >
+            <option value="linear">Linear</option>
+            <option value="exponential">Exponential</option>
+          </select>
+        </label>
+        {mapping.curve === 'exponential' && (
+          <label title="Positive: stays near Min until the band gets loud. Negative: rises quickly, then levels off near Max. 0 = linear.">
+            Steepness
+            <input
+              type="number"
+              step={0.5}
+              min={-20}
+              max={20}
+              value={mapping.steepness ?? DEFAULT_CURVE_STEEPNESS}
+              onChange={(e) => {
+                const v = num(e.target.value);
+                onUpdate({ steepness: Number.isFinite(v) ? Math.max(-20, Math.min(20, v)) : 0 });
+              }}
+            />
+          </label>
+        )}
+        <label title="Multiplies the final value (after Min/Max and the curve) before it is sent to OpenSpace">
+          Factor
+          <input
+            type="number"
+            step={0.1}
+            value={mapping.factor ?? 1}
+            onChange={(e) => {
+              const v = num(e.target.value);
+              onUpdate({ factor: Number.isFinite(v) ? v : 1 });
+            }}
           />
         </label>
         <div className="band-meter" title="Smoothed band energy">

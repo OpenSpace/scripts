@@ -65,10 +65,11 @@ interface Settings {
   port: number;
   updateRateHz: number;
   smoothing: number;
+  windowMs: number;
 }
 
 function loadSettings(): Settings {
-  const fallback: Settings = { address: 'localhost', port: 4682, updateRateHz: 30, smoothing: 0.5 };
+  const fallback: Settings = { address: 'localhost', port: 4682, updateRateHz: 30, smoothing: 0.5, windowMs: 0 };
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (raw) {
@@ -90,8 +91,12 @@ export default function App(): React.ReactElement {
   const [status, setStatus] = useState<OsStatus>(client.status);
 
   const [mappings, setMappings] = useState<BandMapping[]>(loadMappings);
+  const updateMapping = useCallback((id: string, patch: Partial<BandMapping>): void => {
+    setMappings((ms) => ms.map((m) => (m.id === id ? { ...m, ...patch } : m)));
+  }, []);
   const [updateRateHz, setUpdateRateHz] = useState(initial.current.updateRateHz);
   const [smoothing, setSmoothing] = useState(initial.current.smoothing);
+  const [windowMs, setWindowMs] = useState(initial.current.windowMs);
 
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [deviceId, setDeviceId] = useState('');
@@ -114,9 +119,9 @@ export default function App(): React.ReactElement {
   useEffect(() => {
     localStorage.setItem(
       SETTINGS_KEY,
-      JSON.stringify({ address, port, updateRateHz, smoothing } satisfies Settings)
+      JSON.stringify({ address, port, updateRateHz, smoothing, windowMs } satisfies Settings)
     );
-  }, [address, port, updateRateHz, smoothing]);
+  }, [address, port, updateRateHz, smoothing, windowMs]);
 
   // Track client status
   useEffect(() => {
@@ -132,6 +137,7 @@ export default function App(): React.ReactElement {
     mappings,
     updateRateHz,
     smoothing,
+    windowMs,
     stateRef,
     enabled: captureRunning
   });
@@ -232,6 +238,20 @@ export default function App(): React.ReactElement {
               title="Low = slow/smooth, high = instant"
             />
           </label>
+          <label title="Each value is the mean band energy over this many milliseconds (0 = off; a single FFT frame already spans ~170 ms)">
+            Window (ms)
+            <input
+              type="number"
+              min={0}
+              max={10000}
+              step={50}
+              value={windowMs}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setWindowMs(Number.isFinite(v) ? Math.max(0, Math.min(10000, v)) : 0);
+              }}
+            />
+          </label>
         </div>
       </header>
 
@@ -260,7 +280,7 @@ export default function App(): React.ReactElement {
           />
           <section className="panel">
             <h2>Spectrum</h2>
-            <SpectrumView stateRef={stateRef} mappings={mappings} />
+            <SpectrumView stateRef={stateRef} mappings={mappings} onUpdateMapping={updateMapping} />
           </section>
         </div>
         <div className="column">

@@ -1,8 +1,15 @@
+/** How a band's normalized energy (0..1) is shaped before mapping onto [min, max]. */
+export type MappingCurve = 'linear' | 'exponential';
+
+/** Default steepness for the exponential curve. */
+export const DEFAULT_CURVE_STEEPNESS = 4;
+
 /**
  * A single frequency-band -> property mapping.
  *
- * The (normalized) energy of the FFT band [lowHz, highHz] is mapped linearly
- * onto [min, max] and written to the OpenSpace property `property`.
+ * The (normalized) energy of the FFT band [lowHz, highHz] is shaped by
+ * `curve`, mapped onto [min, max] and written to the OpenSpace property
+ * `property`.
  */
 export interface BandMapping {
   id: string;
@@ -17,6 +24,16 @@ export interface BandMapping {
   min: number;
   /** Property value when the band is at full scale */
   max: number;
+  /** Intensity -> value curve. Missing means `'linear'` (older saved mappings). */
+  curve?: MappingCurve;
+  /**
+   * Steepness `k` of the exponential curve. Positive values stay low for
+   * quiet input and rise sharply near full scale; negative values do the
+   * opposite. Missing means `DEFAULT_CURVE_STEEPNESS`.
+   */
+  steepness?: number;
+  /** Multiplier applied to the final mapped value. Missing means 1. */
+  factor?: number;
 }
 
 export type OsStatus = 'disconnected' | 'connecting' | 'connected';
