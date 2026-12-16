@@ -1,6 +1,7 @@
 import glob
 import os
 import sys
+import json
 import math
 
 # Convert DS/DM geometry to OpenSpace
@@ -270,101 +271,82 @@ for node_index in range(node_count):
     nodes.append(node)
     print('------')
 
-# Create the JSON configuration file
+# Create the SGCT configuration file (SGCT JSON config version 1, as used by
+# OpenSpace 0.20-0.22; newer SGCT versions upgrade it automatically)
+nodes_json = [{
+    'address': master_ip,
+    'port': starting_port,
+    'windows': [{
+        'name': 'OpenSpace',
+        'fullscreen': False,
+        'border': False,
+        'pos': {'x': 0, 'y': 0},
+        'size': {'x': master_resolution[0], 'y': master_resolution[1]},
+        'viewports': [{
+            'pos': {'x': 0.0, 'y': 0.0},
+            'size': {'x': 1.0, 'y': 1.0},
+            'projection': {
+                'type': 'PlanarProjection',
+                'fov': {
+                    'left': master_fov['left'],
+                    'right': master_fov['right'],
+                    'up': master_fov['up'],
+                    'down': master_fov['down']
+                },
+                'orientation': {'yaw': 0.0, 'pitch': 0.0, 'roll': 0.0}
+            }
+        }]
+    }]
+}]
+
+for node_number, n in enumerate(nodes, start=1):
+    windows = []
+    for viewport_index, vp in enumerate(n['viewports']):
+        # windows are laid out two per row: 2 targets -> side by side, 4 -> 2x2
+        col = viewport_index % 2
+        row = viewport_index // 2
+        windows.append({
+            'name': 'Node ' + str(node_number) + ' Target ' + str(viewport_index + 1),
+            'fullscreen': False,
+            'border': False,
+            'pos': {'x': col * n['resolution_x'], 'y': row * n['resolution_y']},
+            'size': {'x': n['resolution_x'], 'y': n['resolution_y']},
+            'viewports': [{
+                'mesh': vp['obj_file'].replace('\\', '/'),
+                'pos': {'x': 0.0, 'y': 0.0},
+                'size': {'x': 1.0, 'y': 1.0},
+                'projection': {
+                    'type': 'PlanarProjection',
+                    'fov': {
+                        'left': vp['left_fov'],
+                        'right': vp['right_fov'],
+                        'up': vp['up_fov'],
+                        'down': vp['down_fov']
+                    },
+                    # SkySkan azimuth == SGCT yaw (old SGCT called it heading)
+                    'orientation': {
+                        'yaw': float(vp['azimuth']),
+                        'pitch': float(vp['elevation']),
+                        'roll': 0.0
+                    }
+                }
+            }]
+        })
+    nodes_json.append({
+        'address': n['ip_address'],
+        'port': starting_port + node_number,
+        'windows': windows
+    })
+
+config = {
+    'version': 1,
+    'masteraddress': master_ip,
+    'settings': {'display': {'swapinterval': 0}},
+    'nodes': nodes_json,
+    'users': [{'eyeseparation': 0.065, 'pos': {'x': 0.0, 'y': 0.0, 'z': 0.0}}]
+}
+
 json_name = configuration_name + '.json'
 with open(json_name, 'w') as f:
-    #convert xml to json
-    f.write('{\n')
-    f.write('  "Cluster": {\n')
-    f.write('    "masterAddress": "' + master_ip + '",\n')
-    f.write('    "Settings": {\n')
-    f.write('      "Display": {\n')
-    f.write('        "swapInterval": 0\n')
-    f.write('      }\n')
-    f.write('    },\n')
-    f.write('    "Nodes": [\n')
-    f.write('      {\n')
-    f.write('        "address": "' + master_ip + '",\n')
-    f.write('        "port": ' + str(starting_port) + ',\n')
-    f.write('        "windows": [\n')
-    f.write('          {\n')
-    f.write('           "fullscreen": false,\n')
-    f.write('           "border": false,\n')
-    f.write('           "name": "OpenSpace",\n')
-    f.write('           "pos": {"x": 0,"y": 0},\n')
-    f.write('           "size": {"x": ' + str(master_resolution[0]) + ',"y": ' + str(master_resolution[1]) + '},\n')
-    f.write('           "viewports": [\n')
-    f.write('              {\n')
-    f.write('               "pos": {"x": 0.0,"y": 0.0},\n')
-    f.write('               "size": {"x": 1.0,"y": 1.0},\n')
-    f.write('               "FOV": {\n')
-    f.write('                    "down": ' + str(master_fov['down']) + ',\n')
-    f.write('                    "left": ' + str(master_fov['left']) + ',\n')
-    f.write('                    "right": ' + str(master_fov['right']) + ',\n')
-    f.write('                    "up": ' + str(master_fov['up']) + '\n')
-    f.write('               },\n')
-    f.write('               "Orientation": {"heading": 0.0,"pitch": 0.0,"roll": 0.0}\n')
-    f.write('              }\n')
-    f.write('           ]\n')
-    f.write('          }\n')
-    f.write('        ]\n')
-    f.write('      },\n')
-    current_idx = 1
-    for n in nodes:
-        f.write('      {\n')
-        f.write('        "address": "' + n['ip_address'] + '",\n')
-        f.write('        "port": ' + str(starting_port + current_idx) + ',\n')
-        f.write('        "windows": [\n')
-        viewport_index = 0
-        for vp in n['viewports']:
-            # windows are laid out two per row: 2 targets -> side by side, 4 -> 2x2
-            col = viewport_index % 2
-            row = viewport_index // 2
-            window_x = col * n['resolution_x']
-            window_y = row * n['resolution_y']
-            f.write('          {\n')
-            f.write('           "fullscreen": false,\n')
-            f.write('           "border": false,\n')
-            f.write('           "name": "#' + str(current_idx) + '",\n')
-            f.write('           "pos": {"x": ' + str(window_x) + ',"y": ' + str(window_y) + '},\n')
-            f.write('           "size": {"x": ' + str(n['resolution_x']) + ',"y": ' + str(n['resolution_y']) + '},\n')
-            f.write('           "viewports": [\n')
-            mesh = vp['obj_file']
-            mesh = mesh.replace('\\', '/')
-            f.write('              {\n')
-            f.write('               "mesh": "' + mesh + '",\n')
-            f.write('               "pos": {"x": 0.0,"y": 0.0},\n')
-            f.write('               "size": {"x": 1.0,"y": 1.0},\n')
-            f.write('               "FOV": {\n')
-            f.write('                    "down": ' + str(vp['down_fov']) + ',\n')
-            f.write('                    "left": ' + str(vp['left_fov']) + ',\n')
-            f.write('                    "right": ' + str(vp['right_fov']) + ',\n')
-            f.write('                    "up": ' + str(vp['up_fov']) + '\n')
-            f.write('               },\n')
-            f.write('               "Orientation": {\n')
-            f.write('                    "heading": ' + str(vp['azimuth']) + ',\n')
-            f.write('                    "pitch": ' + str(vp['elevation']) + ',\n')
-            f.write('                    "roll": 0.0\n')
-            f.write('               }\n')
-            f.write('              }\n')
-            viewport_index = viewport_index + 1
-            f.write('            ]\n') #close viewports
-            f.write('          }') #close windows object
-            if viewport_index < len(n['viewports']):
-                f.write(',')
-            f.write('\n')
-        f.write('        ]\n') #close windows array
-        f.write('      }') #close node
-
-        if current_idx < len(nodes):
-            f.write(',')
-        f.write('\n')
-        current_idx = current_idx + 1
-    f.write('    ],\n')
-    f.write('    "User": {\n')
-    f.write('      "eyeSeparation": 0.065,\n')
-    f.write('      "Pos": {"x": 0.0,"y": 0.0,"z": 0.0}\n')
-    f.write('    }\n')
-    f.write('  }\n')
-    f.write('}\n')
-    print('Configuration file "' + json_name + '" created successfully.')
+    json.dump(config, f, indent=2)
+print('Configuration file "' + json_name + '" created successfully.')
