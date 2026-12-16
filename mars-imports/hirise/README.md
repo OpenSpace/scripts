@@ -49,14 +49,18 @@ at 1 m/px, searching ±6 px shifts for the best alignment. On 16 DTMs:
 
 ## Phase 3: local prototype
 
-Runs in WSL on ext4 (`~/mars-imports-work/hirise`, override with `HIRISE_WORK`). Needs GDAL
-and numpy, plus `mrf_insert` and `can` in `~/bin` (override with `MRF_BIN`).
+Runs in WSL on ext4 (`~/mars-imports-work/hirise`, override with `HIRISE_WORK`; the MRFs
+can go elsewhere with `HIRISE_MRF_DIR`). Needs GDAL and numpy, plus `can` in `~/bin`
+(override with `MRF_BIN`).
 
 ```
-python3 per_dtm/process_dtm.py --dtm-id DTEED_008884_1845_020000_1845_A01 ...
+python3 per_dtm/process_dtm.py --dtm-id DTEED_008884_1845_020000_1845_A01 ...  # COGs + tile packages
+python3 mrf/tiles.py cut DTM_ID ...            # (re)cut packages from existing COGs
 python3 qa/measure_offsets.py                  # offsets vs ESRI and DEM vs ortho -> sidecars
 python3 mrf/assemble.py create                 # empty global MRFs, sparse .idx
-python3 mrf/assemble.py insert                 # per-pixel merge + overview patch
+python3 mrf/assemble.py add                    # append packages (any order)
+python3 mrf/assemble.py resolve                # merge pages several DTMs touch, by priority
+python3 mrf/assemble.py overviews              # overviews over changed pages, all cores
 python3 qa/check_mrf.py                        # lossless round trip, overviews
 python3 mrf/assemble.py can                    # canned .ix
 python3 mrf/assemble.py publish /var/www/openspace/Mars
@@ -75,19 +79,29 @@ DTEEC_032206_1675_031850_1675_A01 (1 m, Coprates Chasma slopes, −12.6°),
 DTEED_008884_1845_020000_1845_A01 (2 m, 4.3°) and DTEEC_026076_2320_026419_2320_A01
 (1 m, 51.7°).
 
-### Building mrf_insert and can
+### Building can
 
-GDAL 3.4.1 doesn't ship `mrf_apps`. The tools are in
-[nasa-gibs/mrf](https://github.com/nasa-gibs/mrf) (`mrf_apps/`). `can` builds on its own.
-`mrf_insert` also needs GDAL's internal `marfa.h` (from `frmts/mrf` of the matching GDAL
-source), and it calls `MRFDataset::PatchOverview`, which Ubuntu's libgdal doesn't export.
-`PatchOverview` is virtual, so building against a copy of `marfa.h` with `final` removed
-from `class MRFDataset` makes the call go through the vtable:
+GDAL 3.4.1 doesn't ship `mrf_apps`. `can` is in
+[nasa-gibs/mrf](https://github.com/nasa-gibs/mrf) (`mrf_apps/`) and builds on its own.
+(`mrf_insert` was used before the package-based assembly and is no longer needed.)
+
+### NRP
+
+[nrp/](nrp/) runs the per-DTM step as one Indexed Job (namespace `amnh-openspace-hub`):
 
 ```
-sed -i 's/class MRFDataset final: public/class MRFDataset : public/' inc/marfa.h
-g++ -O2 -std=c++14 -I/usr/include/gdal -I inc -o ~/bin/mrf_insert mrf_apps/mrf_insert.cpp -lgdal
+AWS_PROFILE=nrp S3_BUCKET=... python3 nrp/pack.py        # code + inventory.csv -> S3
+S3_BUCKET=... nrp/submit.sh hirise-test 408 1 1 1        # one pod: v1 index 408, keep COGs
+S3_BUCKET=... nrp/submit.sh hirise-v1 0 1203 30          # the whole v1 list, 30 at a time
 ```
+
+Pods use `ghcr.io/osgeo/gdal:ubuntu-small-latest`, fetch the code tarball, run
+`nrp/task.py` and upload tile packages and sidecars to the S3 East pool
+(`s3://$S3_BUCKET/hirise/`, layout in `nrp/task.py`). Credentials: the `hirise-s3` Secret
+(`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) in pods, `~/.aws/credentials` locally.
+Sizing from `qa/profile_job.py`: 2 CPU / 8 GiB / 30 GiB scratch, requests = limits (the
+largest DTM peaked at 7.7 GB RSS, 23 min). Assembly runs as one pod on the AMNH FIONA
+(nrp-fiona-001) with a local persistent volume (planned).
 
 ### Findings
 
@@ -105,10 +119,17 @@ g++ -O2 -std=c++14 -I/usr/include/gdal -I inc -o ~/bin/mrf_insert mrf_apps/mrf_i
   3384.4165 km), which at 51.7° moves the ortho 3.2 m south. The ortho is warped with the
   DTM's SRS instead. After both fixes, the measured offsets against ESRI are exactly the
   convention differences above.
-- **mrf_insert copies whole blocks, nodata included.** A DTM's empty bounding-box corners
-  would erase overlapping neighbors. `assemble.py` merges the base level per pixel, then
-  runs `mrf_insert -r Avg -start_level 1` only to patch overviews. (Not yet tested on
-  overlapping DTMs.)
+- **Assembly is package-based (2026-12-15).** The first version merged each DTM into the
+  MRF page by page (read, decode, paste, re-encode, write) and patched overviews with
+  `mrf_insert`: 23 min for the 3 test DTMs on one core, about 6 days for the full set.
+  Now per-DTM jobs cut PNG packages and `assemble.py` appends their bytes and writes the
+  MRF index itself, then builds overviews once in parallel: under 40 s for the same 3
+  DTMs (cut 36 s spread over jobs, add 2 s, overviews 35 s). Base pages and all ortho
+  overview levels are pixel-identical to the old build.
+- **The old DEM overviews were biased** upward by about 0.9 m per level (+0.9, +1.8,
+  +2.7 m at levels 1–3 against the true block means; `mrf_insert` from the Float32 COG).
+  This was the +3–4 m against ESRI at z11 in `check_mrf`. The new DEM overviews average
+  the served Int16 base (mean error ~0, within rounding).
 - **MRF checks.** Both layers are PNG pages and round-trip bit-exact. Overviews have data at every level. Canned indexes: 5.9 MB (DEM) and
   94 MB (ortho) for 17.9 and 286 GB nominal. mod_mrf serves them with `CannedIndex On`.
 - **Ortho is PNG, not JPEG (decided 2026-12-15).** Inside the MRF a JPEG ortho keeps nodata

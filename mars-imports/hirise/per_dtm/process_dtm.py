@@ -8,14 +8,18 @@ For one equirectangular inventory row:
   3. warp the DEM: Float32 meters above the areoid, bilinear, nodata 0,
   4. warp the ortho to the same bounds at 4x: Byte, cubic, nodata 0, real zeros -> 1,
   5. write DEFLATE COGs and check the 4x size and bounds,
-  6. write a sidecar: sources, label georeferencing, datum, stats, offsets (measured later).
+  6. cut both COGs into PNG tile packages on the global page grid (mrf/tiles.py), ready
+     to append to the MRFs,
+  7. write a sidecar: sources, label georeferencing, datum, stats, packages, offsets
+     (measured later).
 
 Runs wherever GDAL + numpy are installed (WSL locally, ghcr.io/osgeo/gdal on NRP):
   python3 per_dtm/process_dtm.py --dtm-id DTEEC_032206_1675_031850_1675_A01
   python3 per_dtm/process_dtm.py --index 17          # or JOB_COMPLETION_INDEX in the env
 
 --index counts rows of the v1 job list (equirectangular rows with an ortho, see v1_rows).
-Outputs go to <work>/cog/<dtm_id>/. Uploading to S3 is added for the NRP pilot.
+Outputs go to <work>/cog/<dtm_id>/ and <work>/tiles/<dtm_id>/. Uploading to S3 is added
+for the NRP pilot.
 """
 
 import argparse
@@ -41,6 +45,8 @@ from common.crs import MARS_2000_SPHERE_WKT  # noqa: E402
 from common.grid import DEM_GRID, ORTHO_GRID, TILE  # noqa: E402
 from common.hirise import (DTM_VERTICAL_DATUM, PDS_CONFIG, configure_gdal,  # noqa: E402
                            expected_origin, gdal_source, label_for, same_projection)
+sys.path.insert(0, str(HERE.parent / "mrf"))
+import tiles  # noqa: E402
 
 VERSION = "0.2"
 USER_AGENT = f"mars-imports-hirise/{VERSION}"
@@ -257,7 +263,8 @@ def process(row: dict, work: Path, keep_raw: bool = True, force: bool = False) -
     dem_cog = out_dir / f"{dtm_id}_dem.tif"
     ortho_cog = out_dir / f"{dtm_id}_ortho.tif"
     sidecar = out_dir / f"{dtm_id}.json"
-    if not force and dem_cog.exists() and ortho_cog.exists() and sidecar.exists():
+    packaged = all(tiles.package_paths(dtm_id, k, work)[1].exists() for k in ("dem", "ortho"))
+    if not force and dem_cog.exists() and ortho_cog.exists() and sidecar.exists() and packaged:
         print(f"{dtm_id}: outputs exist, skipping", flush=True)
         return json.loads(sidecar.read_text())
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -318,10 +325,13 @@ def process(row: dict, work: Path, keep_raw: bool = True, force: bool = False) -
                                            "in_esri", "overlap_ids")},
         "offsets": {},  # filled by qa/measure_offsets.py; measured, never applied
         "problems": problems,
-        "timing_s": {"download": round(td - t0, 1), "dem_warp": round(t1 - td, 1),
-                     "ortho_warp": round(t2 - t1, 1),
-                     "total": round(time.time() - t0, 1)},
     }
+    print(f"{dtm_id}: tile packages", flush=True)
+    side["packages"] = {k: tiles.cut(cog, k, side, work) for k, cog in (("dem", dem_cog), ("ortho", ortho_cog))}
+    t3 = time.time()
+    side["timing_s"] = {"download": round(td - t0, 1), "dem_warp": round(t1 - td, 1),
+                        "ortho_warp": round(t2 - t1, 1), "packages": round(t3 - t2, 1),
+                        "total": round(t3 - t0, 1)}
     sidecar.write_text(json.dumps(side, indent=1))
     if not keep_raw:
         shutil.rmtree(raw, ignore_errors=True)

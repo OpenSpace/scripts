@@ -1,0 +1,65 @@
+# Per-DTM Indexed Job. Fill the ${...} with nrp/submit.sh, which pipes this to kubectl.
+# One pod per DTM: index = JOB_COMPLETION_INDEX + INDEX_OFFSET into the v1 job list.
+# Sizing from qa/profile_job.py: largest DTM peaks at 7.7 GB RSS, mean CPU ~0.85-1 core.
+# NRP rules: limits = requests for large runs; CPU use 20-200 %, RAM 20-150 % of request.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${JOB_NAME}
+  labels: {app: hirise-per-dtm}
+spec:
+  completionMode: Indexed
+  completions: ${COMPLETIONS}
+  parallelism: ${PARALLELISM}
+  backoffLimitPerIndex: 3
+  maxFailedIndexes: ${MAX_FAILED}
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels: {app: hirise-per-dtm}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: dtm
+        image: ghcr.io/osgeo/gdal:ubuntu-small-latest
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -euo pipefail
+          python3 -c "import numpy" 2>/dev/null || { apt-get update -qq && apt-get install -y -qq python3-numpy >/dev/null; }
+          cd /tmp
+          python3 - <<'EOF'
+          import os
+          from osgeo import gdal
+          gdal.SetConfigOption("AWS_S3_ENDPOINT", "rook-ceph-rgw-easts3.rook-east")
+          gdal.SetConfigOption("AWS_HTTPS", "NO")
+          gdal.SetConfigOption("AWS_VIRTUAL_HOSTING", "FALSE")
+          src = f"/vsis3/{os.environ['S3_BUCKET']}/hirise/code/mars-imports.tar.gz"
+          f = gdal.VSIFOpenL(src, "rb")
+          assert f is not None, f"cannot read {src}"
+          gdal.VSIFSeekL(f, 0, 2); n = gdal.VSIFTellL(f); gdal.VSIFSeekL(f, 0, 0)
+          open("code.tar.gz", "wb").write(gdal.VSIFReadL(1, n, f))
+          gdal.VSIFCloseL(f)
+          EOF
+          tar xzf code.tar.gz
+          exec python3 mars-imports/hirise/nrp/task.py
+        env:
+        - {name: S3_BUCKET, value: "${S3_BUCKET}"}
+        - {name: INDEX_OFFSET, value: "${INDEX_OFFSET}"}
+        - {name: KEEP_COGS, value: "${KEEP_COGS}"}
+        - {name: HIRISE_WORK, value: /work}
+        - {name: HIRISE_THREADS, value: "2"}
+        - {name: GDAL_CACHEMAX, value: "1024"}
+        - name: NODE_NAME
+          valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+        envFrom:
+        - secretRef: {name: hirise-s3}   # AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+        resources:
+          requests: {cpu: "2", memory: 8Gi, ephemeral-storage: 30Gi}
+          limits: {cpu: "2", memory: 8Gi, ephemeral-storage: 30Gi}
+        volumeMounts:
+        - {name: work, mountPath: /work}
+      volumes:
+      - name: work
+        emptyDir: {sizeLimit: 28Gi}
