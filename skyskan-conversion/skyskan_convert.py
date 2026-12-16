@@ -317,15 +317,16 @@ with open(json_name, 'w') as f:
         f.write('        "windows": [\n')
         viewport_index = 0
         for vp in n['viewports']:
-            window_x = n['resolution_x']
-            window_y = 0
-            if (viewport_index >= target_count/2):
-                window_y = n['resolution_y']
+            # windows are laid out two per row: 2 targets -> side by side, 4 -> 2x2
+            col = viewport_index % 2
+            row = viewport_index // 2
+            window_x = col * n['resolution_x']
+            window_y = row * n['resolution_y']
             f.write('          {\n')
             f.write('           "fullscreen": false,\n')
             f.write('           "border": false,\n')
             f.write('           "name": "#' + str(current_idx) + '",\n')
-            f.write('           "pos": {"x": 0,"y": 0},\n')
+            f.write('           "pos": {"x": ' + str(window_x) + ',"y": ' + str(window_y) + '},\n')
             f.write('           "size": {"x": ' + str(n['resolution_x']) + ',"y": ' + str(n['resolution_y']) + '},\n')
             f.write('           "viewports": [\n')
             mesh = vp['obj_file']
