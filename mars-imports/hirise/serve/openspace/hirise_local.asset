@@ -1,0 +1,43 @@
+-- Test layers: the mars-imports HiRISE mosaic served by the local AHTSE (WSL Apache).
+-- Compare against the ESRI layers "HiRISE-LS" and "HiRISE-LS-DEM".
+local marsAsset = asset.require("scene/solarsystem/planets/mars/globe")
+
+local Ortho = {
+  Identifier = "HiRISE-Mosaic-Local",
+  Name = "HiRISE mosaic (local test)",
+  Enabled = asset.enabled,
+  ZIndex = 71,
+  FilePath = asset.resource("hirise_ortho_local.vrt"),
+  BlendMode = "Color",
+  Description = "mars-imports HiRISE ortho mosaic, PNG MRF served from http://localhost/Mars"
+}
+
+local Dem = {
+  Identifier = "HiRISE-Mosaic-DEM-Local",
+  Name = "HiRISE mosaic DEM (local test)",
+  Enabled = asset.enabled,
+  ZIndex = 51,
+  FilePath = asset.resource("hirise_dem_local.wms"),
+  TilePixelSize = 129,
+  Description = "mars-imports HiRISE DEM mosaic, Int16 m, PNG MRF served from http://localhost/Mars"
+}
+
+asset.onInitialize(function()
+  openspace.globebrowsing.addLayer(marsAsset.Mars.Identifier, "ColorLayers", Ortho)
+  openspace.globebrowsing.addLayer(marsAsset.Mars.Identifier, "HeightLayers", Dem)
+end)
+
+asset.onDeinitialize(function()
+  openspace.globebrowsing.deleteLayer(marsAsset.Mars.Identifier, "HeightLayers", Dem)
+  openspace.globebrowsing.deleteLayer(marsAsset.Mars.Identifier, "ColorLayers", Ortho)
+end)
+
+asset.export("ortho", Ortho)
+asset.export("dem", Dem)
+
+asset.meta = {
+  Name = "HiRISE mosaic (local test)",
+  Description = "Phase 3 prototype layers from mars-imports/hirise, served by local AHTSE",
+  Author = "AMNH OpenSpace",
+  License = "HiRISE data: NASA/JPL/University of Arizona, public domain PDS products"
+}

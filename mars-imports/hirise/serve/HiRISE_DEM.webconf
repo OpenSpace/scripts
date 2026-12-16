@@ -1,0 +1,7 @@
+RegExp .*/tile/.*
+Size 20971520 10485760 1 1
+PageSize 512 512 1 1
+DataFile /var/www/openspace/Mars/HiRISE_DEM/HiRISE_DEM.ppg
+IndexFile /var/www/openspace/Mars/HiRISE_DEM/HiRISE_DEM.ix
+CannedIndex On
+SkippedLevels 1

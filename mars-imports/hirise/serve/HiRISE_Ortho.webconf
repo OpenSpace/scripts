@@ -1,0 +1,7 @@
+RegExp .*/tile/.*
+Size 83886080 41943040 1 1
+PageSize 512 512 1 1
+DataFile /var/www/openspace/Mars/HiRISE_Ortho/HiRISE_Ortho.ppg
+IndexFile /var/www/openspace/Mars/HiRISE_Ortho/HiRISE_Ortho.ix
+CannedIndex On
+SkippedLevels 1
