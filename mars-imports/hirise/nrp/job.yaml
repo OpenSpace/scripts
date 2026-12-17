@@ -21,13 +21,12 @@ spec:
       restartPolicy: Never
       containers:
       - name: dtm
-        image: ghcr.io/osgeo/gdal:ubuntu-small-latest
+        image: ghcr.io/osgeo/gdal:ubuntu-small-3.13.4   # pinned: -latest pulled a 3.14 beta
         imagePullPolicy: IfNotPresent
         command: ["/bin/bash", "-c"]
         args:
         - |
           set -euo pipefail
-          python3 -c "import numpy" 2>/dev/null || { apt-get update -qq && apt-get install -y -qq python3-numpy >/dev/null; }
           cd /tmp
           python3 - <<'EOF'
           import os

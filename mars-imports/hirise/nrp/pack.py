@@ -3,6 +3,8 @@
   AWS_PROFILE=nrp S3_BUCKET=... python3 nrp/pack.py [--dry-run]
 
 Uploads s3://$S3_BUCKET/hirise/code/mars-imports.tar.gz through the public endpoint.
+Also packs the MRF `can` binary ($MRF_BIN/can, default ~/bin/can) as mars-imports/bin/can
+for the assembly pod; it needs only libstdc++, which the GDAL image has.
 Credentials: ~/.aws/credentials (profile named by AWS_PROFILE), never in this repo.
 """
 
@@ -17,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]  # mars-imports/
 sys.path.insert(0, str(HERE))
 
+BIN = Path(os.environ.get("MRF_BIN", Path.home() / "bin"))
 PARTS = ["common", "hirise/per_dtm", "hirise/mrf", "hirise/nrp", "hirise/data/inventory.csv"]
 
 
@@ -31,6 +34,11 @@ def build(path: Path) -> list:
                 arc = "mars-imports/" + f.relative_to(ROOT).as_posix()
                 tar.add(f, arcname=arc)
                 names.append(arc)
+        can = BIN / "can"
+        if not can.is_file():
+            raise SystemExit(f"{can} not found (set MRF_BIN): the assembly pod needs it")
+        tar.add(can, arcname="mars-imports/bin/can")
+        names.append("mars-imports/bin/can")
     return names
 
 

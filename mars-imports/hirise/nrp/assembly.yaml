@@ -1,0 +1,65 @@
+# Assembly Job: one pod that adds per-DTM tile packages from S3 into the global MRFs on the
+# hirise-assembly PVC (nrp/pvc.yaml). Fill the ${...} with nrp/assemble.sh.
+# Runs to completion and exits (no waiting): rerun it to pick up newly finished DTMs.
+# FINAL=1 also runs resolve, overviews and can, once every DTM is added.
+# Sizing: `add` is one process (I/O bound); `overviews` uses ASSEMBLY_WORKERS processes.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${JOB_NAME}
+  labels: {app: hirise-assembly}
+spec:
+  backoffLimit: 2              # every step is idempotent, so a retry resumes
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels: {app: hirise-assembly}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:          # the RBD volume attaches only to nodes in its own region
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: topology.kubernetes.io/region, operator: In, values: [us-east]}
+      containers:
+      - name: assemble
+        image: ghcr.io/osgeo/gdal:ubuntu-small-3.13.4   # same as nrp/job.yaml
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -euo pipefail
+          cd /tmp
+          python3 - <<'EOF'
+          import os
+          from osgeo import gdal
+          gdal.SetConfigOption("AWS_S3_ENDPOINT", "rook-ceph-rgw-easts3.rook-east")
+          gdal.SetConfigOption("AWS_HTTPS", "NO")
+          gdal.SetConfigOption("AWS_VIRTUAL_HOSTING", "FALSE")
+          src = f"/vsis3/{os.environ['S3_BUCKET']}/hirise/code/mars-imports.tar.gz"
+          f = gdal.VSIFOpenL(src, "rb")
+          assert f is not None, f"cannot read {src}"
+          gdal.VSIFSeekL(f, 0, 2); n = gdal.VSIFTellL(f); gdal.VSIFSeekL(f, 0, 0)
+          open("code.tar.gz", "wb").write(gdal.VSIFReadL(1, n, f))
+          gdal.VSIFCloseL(f)
+          EOF
+          tar xzf code.tar.gz
+          exec python3 mars-imports/hirise/nrp/assemble_task.py
+        env:
+        - {name: S3_BUCKET, value: "${S3_BUCKET}"}
+        - {name: FINAL, value: "${FINAL}"}
+        - {name: HIRISE_WORK, value: /data/hirise}        # MRFs in /data/hirise/mrf
+        - {name: MRF_BIN, value: /tmp/mars-imports/bin}   # `can`, packed by nrp/pack.py
+        - {name: ASSEMBLY_WORKERS, value: "4"}            # = the CPU limit (affinity shows the whole node)
+        - {name: GDAL_CACHEMAX, value: "512"}
+        envFrom:
+        - secretRef: {name: hirise-s3}
+        resources:
+          requests: {cpu: "4", memory: 8Gi, ephemeral-storage: 10Gi}
+          limits: {cpu: "4", memory: 8Gi, ephemeral-storage: 10Gi}
+        volumeMounts:
+        - {name: data, mountPath: /data}
+      volumes:
+      - name: data
+        persistentVolumeClaim: {claimName: hirise-assembly}

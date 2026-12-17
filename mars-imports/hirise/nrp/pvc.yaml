@@ -1,0 +1,16 @@
+# Persistent volume for the global MRFs, built by the assembly Job (nrp/assembly.yaml).
+# NRP approved 1 TB on rook-ceph-block-east (2026-12-16): same pool as the S3 bucket.
+#   kubectl apply -n amnh-openspace-hub -f nrp/pvc.yaml
+# The class formats xfs (sparse files work: the ortho .idx is ~290 GB nominal, nearly all
+# holes) and allows expansion, so raise `storage` later if the MRFs outgrow it.
+# Delete it once the MRFs are on the Globus share: NRP purges volumes idle for 6 months.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hirise-assembly
+  labels: {app: hirise-assembly}
+spec:
+  storageClassName: rook-ceph-block-east
+  accessModes: [ReadWriteOnce]   # one writer: the assembly pod (later a Globus pod)
+  resources:
+    requests: {storage: 1Ti}
