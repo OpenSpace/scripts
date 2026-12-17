@@ -1,22 +1,25 @@
 """MRF page codec and per-DTM tile packages.
 
-A tile package is one layer of one DTM cut into 512 px pages on the global grid, PNG
-encoded exactly as they will sit in the MRF data file:
+A tile package is one layer of one DTM cut into 512 px pages on the global grid, encoded
+exactly as they will sit in the MRF data file:
 
-  <work>/tiles/<dtm_id>/<dtm_id>_<kind>.tiles        PNG pages, concatenated
+  <work>/tiles/<dtm_id>/<dtm_id>_<kind>.tiles        encoded pages, concatenated
   <work>/tiles/<dtm_id>/<dtm_id>_<kind>.tiles.json   {"dtm_id", "kind", "priority",
                                                       "tiles": [[row, col, offset, size], ...]}
 
-Per-DTM jobs cut the packages (the PNG encoding is the expensive part, so it runs in
+Per-DTM jobs cut the packages (the encoding is the expensive part, so it runs in
 parallel across pods); mrf/assemble.py appends their bytes to the MRF without re-encoding.
 All-nodata pages are left out. Rows and columns are base-level page numbers.
 
   python3 mrf/tiles.py cut DTM_ID [...]    # cut packages from existing COGs
 
 Page formats (both nodata 0):
-  dem    Int16 meters, stored as 16-bit grayscale PNG holding the Int16 bits (decoders that
-         read UInt16 must reinterpret, as GDAL WMS with DataType Int16 does); rint, real
-         0 m -> 1 m, clipped to +-32767
+  dem    Float32 meters, raw LERC2 blob (as GDAL's MRF driver writes with COMPRESS=LERC),
+         max error DEM_MAX_ERROR. LERC keeps a validity mask, so nodata decodes as exactly
+         0; a real height within NEAR_ZERO of 0 m could also decode to 0, so it is stored
+         as +-NEAR_ZERO (the Float32 twin of the old Int16 "real 0 m -> 1 m" rule).
+         Chosen over 16-bit PNG for precision: PNG holds integers only, so the DEM was
+         rounded to whole meters, while HiRISE DTMs are good to well under a meter.
   ortho  Byte, 8-bit grayscale PNG; real zeros were already nudged to 1 in the COG
 """
 
@@ -40,37 +43,55 @@ from common.grid import DEM_GRID, ORTHO_GRID, TILE  # noqa: E402
 
 WORK = Path(os.environ.get("HIRISE_WORK", Path.home() / "mars-imports-work" / "hirise"))
 GRIDS = {"dem": DEM_GRID, "ortho": ORTHO_GRID}
-DTYPES = {"dem": np.int16, "ortho": np.uint8}
+DTYPES = {"dem": np.float32, "ortho": np.uint8}
 THREADS = int(os.environ.get("HIRISE_THREADS") or len(os.sched_getaffinity(0)))
 PNG_OPTS = ["ZLEVEL=6"]
+DEM_MAX_ERROR = 0.1          # meters, LERC maxZError (GDAL MRF option LERC_PREC)
+NEAR_ZERO = 2 * DEM_MAX_ERROR
+LERC_OPTS = ["COMPRESS=LERC", f"BLOCKSIZE={TILE}", f"OPTIONS=LERC_PREC={DEM_MAX_ERROR}"]
 
 
 # ---------------------------------------------------------------- codec
 
-def encode(a: np.ndarray, kind: str) -> bytes:
-    """One 512 x 512 page -> PNG bytes."""
-    if kind == "dem":
-        a, gtype = a.astype(np.int16).view(np.uint16), gdal.GDT_UInt16
-    else:
-        a, gtype = a.astype(np.uint8), gdal.GDT_Byte
-    mem = gdal.GetDriverByName("MEM").Create("", a.shape[1], a.shape[0], 1, gtype)
-    mem.GetRasterBand(1).WriteArray(a)
-    path = f"/vsimem/enc_{uuid.uuid4().hex}.png"
-    gdal.GetDriverByName("PNG").CreateCopy(path, mem, options=PNG_OPTS)
-    try:
-        f = gdal.VSIFOpenL(path, "rb")
-        gdal.VSIFSeekL(f, 0, 2)
-        n = gdal.VSIFTellL(f)
-        gdal.VSIFSeekL(f, 0, 0)
-        data = gdal.VSIFReadL(1, n, f)
-        gdal.VSIFCloseL(f)
-    finally:
-        gdal.Unlink(path)
+def _read_vsimem(path: str) -> bytes:
+    f = gdal.VSIFOpenL(path, "rb")
+    gdal.VSIFSeekL(f, 0, 2)
+    n = gdal.VSIFTellL(f)
+    gdal.VSIFSeekL(f, 0, 0)
+    data = gdal.VSIFReadL(1, n, f)
+    gdal.VSIFCloseL(f)
     return bytes(data)
 
 
+def encode(a: np.ndarray, kind: str) -> bytes:
+    """One 512 x 512 page -> LERC2 (dem) or PNG (ortho) bytes."""
+    if kind == "dem":
+        # a one-page MRF in memory: its data file is exactly one raw LERC2 page
+        base = f"/vsimem/enc_{uuid.uuid4().hex}"
+        ds = gdal.GetDriverByName("MRF").Create(base + ".mrf", a.shape[1], a.shape[0], 1,
+                                                gdal.GDT_Float32, LERC_OPTS)
+        b = ds.GetRasterBand(1)
+        b.SetNoDataValue(0)  # pixels equal to it go into the LERC mask
+        b.WriteArray(a.astype(np.float32))
+        ds = None
+        try:
+            return _read_vsimem(base + ".lrc")
+        finally:
+            for ext in (".mrf", ".lrc", ".idx", ".mrf.aux.xml"):
+                if gdal.VSIStatL(base + ext) is not None:
+                    gdal.Unlink(base + ext)
+    mem = gdal.GetDriverByName("MEM").Create("", a.shape[1], a.shape[0], 1, gdal.GDT_Byte)
+    mem.GetRasterBand(1).WriteArray(a.astype(np.uint8))
+    path = f"/vsimem/enc_{uuid.uuid4().hex}.png"
+    gdal.GetDriverByName("PNG").CreateCopy(path, mem, options=PNG_OPTS)
+    try:
+        return _read_vsimem(path)
+    finally:
+        gdal.Unlink(path)
+
+
 def decode(data: bytes, kind: str) -> np.ndarray:
-    path = f"/vsimem/dec_{uuid.uuid4().hex}.png"
+    path = f"/vsimem/dec_{uuid.uuid4().hex}"  # GDAL recognises PNG and LERC2 by content
     gdal.FileFromMemBuffer(path, data)
     try:
         ds = gdal.Open(path)  # keep the dataset alive while its band is read
@@ -78,15 +99,18 @@ def decode(data: bytes, kind: str) -> np.ndarray:
         ds = None
     finally:
         gdal.Unlink(path)
-    return a.view(np.int16) if kind == "dem" else a.astype(np.uint8, copy=False)
+    return a.astype(DTYPES[kind], copy=False)
 
 
-def dem_to_int16(s: np.ndarray) -> np.ndarray:
-    """Float32 meters (nodata 0) -> Int16 page values (nodata 0, real 0 m -> 1 m)."""
-    m = s != 0
-    s = np.rint(s)
-    s[m & (s == 0)] = 1
-    return np.clip(s, -32767, 32767).astype(np.int16)
+def dem_values(s: np.ndarray, valid: np.ndarray = None) -> np.ndarray:
+    """Float meters -> Float32 page values: nodata 0, real heights within NEAR_ZERO of 0 m
+    pushed out to +-NEAR_ZERO so they cannot decode as nodata. `valid` defaults to s != 0."""
+    s = s.astype(np.float32)
+    v = s != 0 if valid is None else valid
+    near = v & (np.abs(s) < NEAR_ZERO)
+    s[near] = np.where(s[near] < 0, -NEAR_ZERO, NEAR_ZERO)
+    s[~v] = 0
+    return s
 
 
 # ---------------------------------------------------------------- packages
@@ -125,7 +149,7 @@ def cut(cog: Path, kind: str, side: dict, work: Path = WORK) -> dict:
             return None
         t = np.zeros((TILE, TILE), DTYPES[kind])
         t[y0 - by * TILE:y1 - by * TILE, x0 - bx * TILE:x1 - bx * TILE] = (
-            dem_to_int16(s) if kind == "dem" else s.astype(np.uint8))
+            dem_values(s) if kind == "dem" else s.astype(np.uint8))
         return encode(t, kind)
 
     data_path, index_path = package_paths(side["dtm_id"], kind, work)

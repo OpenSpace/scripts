@@ -60,6 +60,6 @@ class GlobalGrid:
         return x0, y0, x1, y1
 
 
-DEM_GRID = GlobalGrid("hirise_dem", 15)  # 20,971,520 x 10,485,760, Int16 in the MRF
+DEM_GRID = GlobalGrid("hirise_dem", 15)  # 20,971,520 x 10,485,760, Float32 LERC in the MRF
 ORTHO_GRID = GlobalGrid("hirise_ortho", 17)  # 83,886,080 x 41,943,040, Byte
 assert ORTHO_GRID.size[0] == 4 * DEM_GRID.size[0]

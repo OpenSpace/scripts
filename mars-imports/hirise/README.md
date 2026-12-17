@@ -6,7 +6,7 @@ equirectangular HiRISE DTM into:
 - **Per-DTM COGs on the global grid:** a Float32 DEM (meters above the areoid) and a Byte
   ortho, each with a JSON sidecar. These are the full-precision copies that other
   mars-imports stages pull from.
-- **Two global MRFs:** an Int16 DEM and a grayscale ortho, on the same grid as ESRI's HiRISE
+- **Two global MRFs:** a Float32 LERC DEM (max error 0.1 m) and a grayscale PNG ortho, on the same grid as ESRI's HiRISE
   Local Set, served by OpenSpace-AHTSE.
 
 The plan is in the Claude Doc "HiRISE global DEM + ortho mosaic plan". Polar-stereographic
@@ -92,16 +92,27 @@ GDAL 3.4.1 doesn't ship `mrf_apps`. `can` is in
 ```
 AWS_PROFILE=nrp S3_BUCKET=... python3 nrp/pack.py        # code + inventory.csv -> S3
 S3_BUCKET=... nrp/submit.sh hirise-test 408 1 1 1        # one pod: v1 index 408, keep COGs
-S3_BUCKET=... nrp/submit.sh hirise-v1 0 1203 30          # the whole v1 list, 30 at a time
+S3_BUCKET=... nrp/submit.sh hirise-v1 0 1203 10          # the whole v1 list, 10 at a time
+kubectl apply -n amnh-openspace-hub -f nrp/pvc.yaml      # 1 TiB rook-ceph-block-east, once
+S3_BUCKET=... nrp/assemble.sh hirise-asm-1               # add finished DTMs (rerun any time)
+S3_BUCKET=... nrp/assemble.sh hirise-asm-final final     # last pass: + resolve, overviews, can
 ```
 
-Pods use `ghcr.io/osgeo/gdal:ubuntu-small-latest`, fetch the code tarball, run
+Pods use `ghcr.io/osgeo/gdal:ubuntu-small-3.13.4` (pinned: `-latest` pulled a 3.14 beta), fetch the code tarball, run
 `nrp/task.py` and upload tile packages and sidecars to the S3 East pool
 (`s3://$S3_BUCKET/hirise/`, layout in `nrp/task.py`). Credentials: the `hirise-s3` Secret
 (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) in pods, `~/.aws/credentials` locally.
 Sizing from `qa/profile_job.py`: 2 CPU / 8 GiB / 30 GiB scratch, requests = limits (the
-largest DTM peaked at 7.7 GB RSS, 23 min). Assembly runs as one pod on the AMNH FIONA
-(nrp-fiona-001) with a local persistent volume (planned).
+largest DTM peaked at 7.7 GB RSS, 23 min). Parallelism 10: NRP allows us 20-50, but every
+pod downloads from the HiRISE PDS server.
+
+Assembly is one Job (`nrp/assembly.yaml`, 4 CPU / 8 GiB, pinned to us-east nodes) running
+`nrp/assemble_task.py` on the `hirise-assembly` PVC (`nrp/pvc.yaml`; NRP approved 1 TB on
+`rook-ceph-block-east`, which is xfs and expandable). Each pass downloads the packages of
+every DTM with a `done/` marker that is not yet added, adds them one DTM at a time and
+deletes the local copy, so the PVC holds only the MRFs. Run it while per-DTM Jobs are going
+or after; the `final` pass (resolve, overviews, can) runs once, because overviews append new
+page copies each time. The canned `.ix` files then go to the Globus share (not yet set up).
 
 ### Findings
 
@@ -122,15 +133,24 @@ largest DTM peaked at 7.7 GB RSS, 23 min). Assembly runs as one pod on the AMNH 
 - **Assembly is package-based (2026-12-15).** The first version merged each DTM into the
   MRF page by page (read, decode, paste, re-encode, write) and patched overviews with
   `mrf_insert`: 23 min for the 3 test DTMs on one core, about 6 days for the full set.
-  Now per-DTM jobs cut PNG packages and `assemble.py` appends their bytes and writes the
+  Now per-DTM jobs cut tile packages and `assemble.py` appends their bytes and writes the
   MRF index itself, then builds overviews once in parallel: under 40 s for the same 3
   DTMs (cut 36 s spread over jobs, add 2 s, overviews 35 s). Base pages and all ortho
   overview levels are pixel-identical to the old build.
 - **The old DEM overviews were biased** upward by about 0.9 m per level (+0.9, +1.8,
   +2.7 m at levels 1–3 against the true block means; `mrf_insert` from the Float32 COG).
   This was the +3–4 m against ESRI at z11 in `check_mrf`. The new DEM overviews average
-  the served Int16 base (mean error ~0, within rounding).
-- **MRF checks.** Both layers are PNG pages and round-trip bit-exact. Overviews have data at every level. Canned indexes: 5.9 MB (DEM) and
+  the served base (Int16 then; Float32 now, see below).
+- **DEM is Float32 LERC, not Int16 PNG (decided 2026-12-17).** PNG stores integers only, so
+  the DEM was rounded to whole meters; HiRISE DTMs are good to well under a meter. Pages are
+  raw LERC2 blobs (GDAL MRF `COMPRESS=LERC`, `LERC_PREC=0.1`, i.e. max error 0.1 m); LERC's
+  validity mask decodes nodata as exactly 0, and real heights within 0.2 m of 0 m are
+  stored as +-0.2 m so they cannot. AHTSE needs nothing new: mod_mrf serves page bytes
+  as-is, and OpenSpace's GDAL already reads LERC (ESRI's DEM layers are LERC). Test set:
+  max error 0.100 m, mean 0.05 m; vs ESRI the base median is −0.17 to +0.03 m and z11 is
+  within 0.2 m. Cost: the DEM is ~4.5× bigger (129 vs 29 MB with overviews for the 3 test
+  DTMs), roughly 55 GB instead of 12 GB for the full set, next to ~700 GB of ortho.
+- **MRF checks.** The ortho round-trips bit-exact; the DEM within 0.1 m. Overviews have data at every level. Canned indexes: 5.9 MB (DEM) and
   94 MB (ortho) for 17.9 and 286 GB nominal. mod_mrf serves them with `CannedIndex On`.
 - **Ortho is PNG, not JPEG (decided 2026-12-15).** Inside the MRF a JPEG ortho keeps nodata
   through its zero mask, but a plain decoder (GDAL WMS in OpenSpace) doesn't see the mask:

@@ -7,8 +7,8 @@
   python3 mrf/assemble.py can                        # canned indexes (.ix) for Globus / mod_mrf
   python3 mrf/assemble.py publish DEST               # copy header, data file and .ix
 
-Two MRFs on the ESRI HiRISE Local Set grid (common.grid), 512 px PNG pages, nodata 0:
-  HiRISE_DEM    Int16 meters above the areoid (.ppg); real 0 m is stored as 1 m
+Two MRFs on the ESRI HiRISE Local Set grid (common.grid), 512 px pages, nodata 0:
+  HiRISE_DEM    Float32 meters above the areoid, LERC2 (.lrc), max error tiles.DEM_MAX_ERROR
   HiRISE_Ortho  Byte (.ppg). JPEG was dropped: plain decoders (GDAL WMS) do not see the
                 MRF zero mask, so edges fringe
 Page encoding lives in mrf/tiles.py; per-DTM jobs cut packages, so this script mostly copies.
@@ -31,8 +31,8 @@ overviews  Rebuilds every overview page above a changed base page, level by leve
 State (owners, pieces, dirty pages) is in <mrf>/assembly.sqlite. Every step is idempotent:
 rerun it after a crash.
 
-The MRFs must live on a file system with sparse files (ext4 on NRP or in WSL, never
-/mnt/c or S3): the ortho .idx is ~290 GB nominal, nearly all holes.
+The MRFs must live on a file system with sparse files (xfs on the NRP PVC, ext4 in WSL;
+never /mnt/c or S3): the ortho .idx is ~290 GB nominal, nearly all holes.
 """
 
 import argparse
@@ -65,8 +65,8 @@ MRF_DIR = Path(os.environ.get("HIRISE_MRF_DIR", WORK / "mrf"))
 BIN = Path(os.environ.get("MRF_BIN", Path.home() / "bin"))
 
 LAYERS = {
-    "dem": {"name": "HiRISE_DEM", "grid": DEM_GRID, "dtype": gdal.GDT_Int16, "ext": "ppg",
-            "opts": ["COMPRESS=PNG"]},
+    "dem": {"name": "HiRISE_DEM", "grid": DEM_GRID, "dtype": gdal.GDT_Float32, "ext": "lrc",
+            "opts": ["COMPRESS=LERC", f"OPTIONS=LERC_PREC={tiles.DEM_MAX_ERROR}"]},
     "ortho": {"name": "HiRISE_Ortho", "grid": ORTHO_GRID, "dtype": gdal.GDT_Byte, "ext": "ppg",
               "opts": ["COMPRESS=PNG"]},
 }
@@ -272,7 +272,7 @@ def resolve() -> None:
 def _reduce(job):
     """Worker: four child pages (or None) -> one parent page (or None if empty)."""
     kind, children = job
-    big = np.zeros((2 * TILE, 2 * TILE), np.int64)
+    big = np.zeros((2 * TILE, 2 * TILE), np.float64 if kind == "dem" else np.int64)
     valid = np.zeros((2 * TILE, 2 * TILE), bool)
     for i, page in enumerate(children):
         if page is None:
@@ -285,15 +285,15 @@ def _reduce(job):
         return None
     s = big.reshape(TILE, 2, TILE, 2).sum(axis=(1, 3))
     n = valid.reshape(TILE, 2, TILE, 2).sum(axis=(1, 3))
-    out = np.zeros((TILE, TILE), np.int64)
     m = n > 0
     if kind == "dem":
-        # Round half to even: rounding half up would bias heights upward ~0.1 m per level,
-        # compounding up the pyramid. (DEM overviews average the Int16 base, so they
-        # differ from GDAL's, which averaged the Float32 COG, by about 1 m per level.)
-        out[m] = np.rint(s[m] / n[m])
-        out[m & (out == 0)] = 1  # a real 0 m would read as nodata
+        # Float mean, no rounding (the Int16 version needed round-half-even to avoid a
+        # per-level upward bias). Each level adds up to DEM_MAX_ERROR of LERC error.
+        out = np.zeros((TILE, TILE), np.float64)
+        out[m] = s[m] / n[m]
+        out = tiles.dem_values(out, valid=m)
     else:
+        out = np.zeros((TILE, TILE), np.int64)
         out[m] = np.floor(s[m] / n[m] + 0.5)  # round half up: identical to GDAL's MRF Avg
     return tiles.encode(out, kind)
 
