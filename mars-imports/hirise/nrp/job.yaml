@@ -54,6 +54,9 @@ spec:
         - {name: GDAL_CACHEMAX, value: "1024"}
         - name: NODE_NAME
           valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+        - name: POD_NAME                       # attempt markers (nrp/task.py)
+          valueFrom: {fieldRef: {fieldPath: metadata.name}}
+        - {name: JOB_NAME, value: "${JOB_NAME}"}
         envFrom:
         - secretRef: {name: hirise-s3}   # AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
         resources:

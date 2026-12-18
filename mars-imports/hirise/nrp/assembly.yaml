@@ -52,6 +52,8 @@ ${INIT_CONTAINERS}
         env:
         - {name: S3_BUCKET, value: "${S3_BUCKET}"}
         - {name: MODE, value: "${MODE}"}
+        - {name: SHARE_SUFFIX, value: "${SHARE_SUFFIX}"}  # e.g. -TEST: separate share folders
+        - {name: PART_GB, value: "${PART_GB}"}            # published data-file part size (nrp/parts.py)
         - {name: HIRISE_WORK, value: /data/hirise}        # MRFs in /data/hirise/mrf
         - {name: MRF_BIN, value: /tmp/mars-imports/bin}   # `can`, packed by nrp/pack.py
         - {name: ASSEMBLY_WORKERS, value: "4"}            # = the CPU limit (affinity shows the whole node)

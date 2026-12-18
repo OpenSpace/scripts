@@ -15,6 +15,10 @@ S3 layout, under s3://$S3_BUCKET/hirise/:
   cog/<dtm_id>/<dtm_id>_{dem,ortho}.tif              only with KEEP_COGS=1
   done/<dtm_id>.json      written last; its presence means everything above is complete
   failed/<dtm_id>.json    the sidecar of a DTM whose checks found problems (not retried)
+  attempts/<job>/<pod>.json   one per pod attempt, written at start (node, index, start) and
+                          updated at the end (outcome, error). A marker left without an end
+                          is an attempt that was killed: evicted, OOM-killed or node lost.
+                          nrp/nodes_log.py builds the node list from these.
 
 Exit 0 when done, already done, or failed checks (deterministic, retrying cannot help);
 exit 1 on errors such as network failures, so the Job retries the index.
@@ -63,14 +67,36 @@ def resources(t_start: float, cg0: dict) -> dict:
             "source": "cgroup" if "cpu_s" in cg else "rusage"}
 
 
+ATTEMPT = {}  # this pod's attempt marker, re-uploaded whenever it changes
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def attempt(**fields) -> None:
+    """Update and upload this pod's attempt marker. Never fails the task."""
+    ATTEMPT.update(fields)
+    try:
+        f = Path(os.environ.get("HIRISE_WORK", "/work")) / "attempt.json"
+        f.write_text(json.dumps(ATTEMPT, indent=1))
+        s3.put(f, f"{os.environ['S3_BUCKET']}/hirise/attempts/{ATTEMPT['job']}/{ATTEMPT['pod']}.json")
+    except Exception as e:  # noqa: BLE001
+        print(f"attempt marker not written: {e!r}", flush=True)
+
+
 def main() -> int:
     t_start, cg0 = time.time(), cgroup()
     bucket = os.environ["S3_BUCKET"]
     index = int(os.environ["JOB_COMPLETION_INDEX"]) + int(os.environ.get("INDEX_OFFSET", 0))
+    s3.configure(inside=os.environ.get("S3_INSIDE", "1") == "1")
+    ATTEMPT.update(job=os.environ.get("JOB_NAME", "unknown"), pod=os.environ.get("POD_NAME", f"index-{index}"),
+                   index=int(os.environ["JOB_COMPLETION_INDEX"]), node=os.environ.get("NODE_NAME", ""),
+                   start=now())
+    attempt()
     todo_key = os.environ.get("TODO_KEY", "")
     keep_cogs = os.environ.get("KEEP_COGS") == "1"
     work = Path(os.environ.get("HIRISE_WORK", "/work"))
-    s3.configure(inside=os.environ.get("S3_INSIDE", "1") == "1")
     gdal.SetConfigOption("GDAL_CACHEMAX", os.environ.get("GDAL_CACHEMAX", "1024"))
     gdal.SetConfigOption("OPJ_NUM_THREADS", str(P.THREADS))
     gdal.SetConfigOption("GDAL_NUM_THREADS", str(P.THREADS))
@@ -85,8 +111,10 @@ def main() -> int:
     dtm_id = row["dtm_id"]
     prefix = f"{bucket}/hirise"
     print(f"index {index}: {dtm_id}, {P.THREADS} threads", flush=True)
+    attempt(dtm_id=dtm_id)
     if s3.exists(f"{prefix}/done/{dtm_id}.json"):
         print(f"{dtm_id}: already done", flush=True)
+        attempt(outcome="already_done", end=now())
         return 0
 
     side = P.process(row, work, keep_raw=False, force=True)
@@ -95,6 +123,7 @@ def main() -> int:
         sc = work / "cog" / dtm_id / f"{dtm_id}.json"
         s3.put(sc, f"{prefix}/failed/{dtm_id}.json")
         print(f"{dtm_id}: checks failed, recorded under failed/: {side['problems']}", flush=True)
+        attempt(outcome="checks_failed", end=now())
         return 0
 
     sent = 0
@@ -114,6 +143,7 @@ def main() -> int:
     print(f"{dtm_id}: uploaded {sent / 1e6:.0f} MB in {side['upload']['seconds']} s", flush=True)
     shutil.rmtree(work / "cog" / dtm_id, ignore_errors=True)
     shutil.rmtree(work / "tiles" / dtm_id, ignore_errors=True)
+    attempt(outcome="succeeded", end=now(), wall_s=side["resources"]["wall_s"])
     return 0
 
 
@@ -122,4 +152,6 @@ if __name__ == "__main__":
         sys.exit(main())
     except Exception as e:  # anything here is worth a retry
         print(f"ERROR: {e!r}", flush=True)
+        if ATTEMPT:
+            attempt(outcome="error", error=repr(e)[:500], end=now())
         sys.exit(1)

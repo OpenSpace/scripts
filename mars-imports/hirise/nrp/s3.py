@@ -70,6 +70,21 @@ def get(key: str, local: Path) -> int:
     return n
 
 
+def get_dir(prefix: str, local_dir: Path, threads: int = 8, chunk_mb: int = 32) -> int:
+    """Download every object under s3://prefix/ into local_dir; returns the bytes there.
+
+    One connection to NRP S3 gives ~5 MB/s, inside the cluster too, so get() is slow for
+    large files. gdal.Sync splits large objects into chunk_mb ranges and fetches them on
+    `threads` connections at once (GDAL >= 3.1).
+    """
+    local_dir = Path(local_dir)
+    local_dir.mkdir(parents=True, exist_ok=True)
+    opts = [f"NUM_THREADS={threads}", f"CHUNK_SIZE={chunk_mb << 20}"]
+    if not gdal.Sync(_vsi(prefix).rstrip("/") + "/", str(local_dir), options=opts):
+        raise IOError(f"download of s3://{prefix}/ failed")
+    return sum(p.stat().st_size for p in local_dir.iterdir() if p.is_file())
+
+
 def exists(key: str) -> bool:
     return gdal.VSIStatL(_vsi(key)) is not None
 

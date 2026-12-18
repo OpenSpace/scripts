@@ -105,10 +105,12 @@ class Globus:
         return self.call("GET", "/submission_id")["value"]
 
     def transfer(self, src: str, dst: str, items: list, label: str, sync: str = "checksum") -> str:
-        """items: (source_path, destination_path, recursive). Checksums are verified."""
+        """items: (source_path, destination_path, recursive). Checksums are verified.
+        sync: exists | size | mtime | checksum (the REST API takes these as 0-3)."""
+        level = {"exists": 0, "size": 1, "mtime": 2, "checksum": 3}[sync]
         body = {"DATA_TYPE": "transfer", "submission_id": self._submission_id(),
                 "source_endpoint": src, "destination_endpoint": dst, "label": label,
-                "verify_checksum": True, "sync_level": sync, "preserve_timestamp": True,
+                "verify_checksum": True, "sync_level": level, "preserve_timestamp": True,
                 "DATA": [{"DATA_TYPE": "transfer_item", "source_path": s, "destination_path": d,
                           "recursive": bool(r)} for s, d, r in items]}
         return self.call("POST", "/transfer", body)["task_id"]

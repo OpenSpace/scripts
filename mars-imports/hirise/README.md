@@ -145,9 +145,18 @@ Share "AMNH OpenSpace Mirror" (guest collection 802c32e2-5831-11ea-971b-021304b0
 
 | folder | contents |
 |---|---|
-| `/Mars/HiRISE-LS-V2/` | `HiRISE_Ortho.mrf`, `.ppg`, `.ix` (served) |
-| `/Mars/HiRISE-LS-DEM-V2/` | `HiRISE_DEM.mrf`, `.lrc`, `.ix` (served) |
+| `/Mars/HiRISE-LS-V2/` | `HiRISE_Ortho.mrf`, `.ix`, data in parts `.ppg.000`, `.001`, ..., `HiRISE-LS-V2.webconf` (served) |
+| `/Mars/HiRISE-LS-DEM-V2/` | `HiRISE_DEM.mrf`, `.ix`, parts `.lrc.000`, ..., `HiRISE-LS-DEM-V2.webconf` (served) |
 | `/Mars/HiRISE-assembly-state/` | `assembly.sqlite`, `pieces/`, `published.json` (for updates) |
+
+`SHARE_SUFFIX=-TEST nrp/assemble.sh NAME final` publishes to `-TEST` copies of all three
+folders instead (state included, so a test never becomes the restore point for updates);
+the service account has rw on those too. `nrp/cleanup.sh` checks only the real folders.
+Server webconfs: `serve/HiRISE-LS-V2.webconf` and `serve/HiRISE-LS-DEM-V2.webconf` (plus
+`-TEST` copies); AHTSE's genconf maps webconf name = data folder = URL `/Mars/<name>/tile/`.
+They point at the server's data root, `/openspace_data/Mars/<name>/`. On the server they go in
+`/usr/lib64/httpd/webconf/Mars/`, each with a `<Directory /openspace_data/Mars/<name>>`
+block in `ahtse.conf`.
 
 Only the header, the data file and the canned `.ix` cross: Globus does not keep sparse
 files, and `can -u` rebuilds the full `.idx` on restore (byte-identical, sparse).
@@ -158,9 +167,22 @@ library only) as a **Globus service account** of the user's: Secret `globus-tran
 (`GLOBUS_CLIENT_ID`, `GLOBUS_CLIENT_SECRET`). It owns the pods' GCP endpoint and has rw
 permission on the three folders above only; no user credentials go to NRP.
 `nrp/globus_svc.sh` runs globus-cli as that account (credentials read from the Secret).
-Publish sends everything as `*.new`, then swaps per layer data file, `.ix`, header: the
-data file is append-only, so the old `.ix` stays valid against the new data file and the
-served layer is never inconsistent. `published.json` goes last.
+The data file crosses **in parts** (`nrp/parts.py`): Globus reads one file at a time in small
+blocks, and the Ceph RBD volume answers small reads at ~8 MB/s (big parallel reads: ~130 MB/s;
+measured 2026-12-18), so one ~840 GB `.ppg` would take days. Publish splits the data file in
+place into 16 GB parts (part k = bytes `[k*16 GiB, (k+1)*16 GiB + 8 MiB)`; the 8 MiB overlap is
+larger than any tile, so every tile lies inside one part and the `.ix` is unchanged), sends
+only new or changed parts, then joins the file back. The data file is append-only, so complete
+parts never change and an update sends only the new parts and the regrown last one. New parts
+go up under their final names; the regrown part, `.ix` and header go as `*.new` and are swapped
+in, so the old `.ix` stays valid on the share. `published.json` goes last.
+
+Publish also writes `<folder>.webconf` into each layer folder, with one mod_mrf
+`DataFile <part> <start> <size>` line per part (and the DEM `EmptyTile`). After every publish,
+install it on the AHTSE server and reload Apache: until then the server keeps serving the old
+tiles, and only new tiles in new parts are missing. GDAL cannot open the MRF from the share
+directly: join the parts first with `python3 nrp/parts.py join HiRISE_Ortho.ppg` (plain `cat`
+does not work because of the overlap). Restore pulls the parts and joins them.
 
 Setup, once per campaign (a new GCP endpoint each time; cleanup deletes the old one):
 
