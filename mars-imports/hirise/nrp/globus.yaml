@@ -1,0 +1,97 @@
+# Globus Connect Personal (GCP) pod: makes the pod's /data a Globus collection, endpoint
+# "hirise-nrp", owned by the user, so the MRFs can be sent to the AHTSE share. Fill the ${...}
+# with nrp/globus.sh. The pod only serves files. Transfers are submitted from anywhere with
+# `globus transfer` under the user's own login, so no user credentials go into the pod.
+#
+# First run only: needs a GCP setup key in the Secret globus-gcp (see nrp/globus.sh).
+# GCP's config is saved on the small globus-home PVC, so later pods reuse the endpoint and
+# the Secret can be deleted.
+# GCP refuses to run as root, so the pod runs as uid 1000. GCP runs without the image's
+# LD_PRELOAD (tcmalloc), which clashes with GCP's bundled libstdc++.
+# Delete the Job once the transfer is done: an idle pod breaks NRP's 20 % CPU rule.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: globus-home
+  labels: {app: hirise-globus}
+spec:
+  storageClassName: rook-ceph-block-east
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 1Gi}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${JOB_NAME}
+  labels: {app: hirise-globus}
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 172800   # 2 days, a safety net; delete it sooner
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: {app: hirise-globus}
+    spec:
+      restartPolicy: Never
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      affinity:
+        nodeAffinity:          # RBD volumes attach only to nodes in their own region
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: topology.kubernetes.io/region, operator: In, values: [us-east]}
+      containers:
+      - name: gcp
+        image: ghcr.io/osgeo/gdal:ubuntu-small-3.13.4   # same as nrp/job.yaml: python3 + GDAL for S3
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -euo pipefail
+          export HOME=/home/gcp
+          cd "$HOME"
+          if [ ! -x gcp/globusconnectpersonal ]; then
+            python3 -c "import urllib.request as u; u.urlretrieve('https://downloads.globus.org/globus-connect-personal/linux/stable/globusconnectpersonal-latest.tgz', 'gcp.tgz')"
+            mkdir -p gcp && tar xzf gcp.tgz -C gcp --strip-components 1 && rm gcp.tgz
+          fi
+          if [ ! -f .gcp-setup-done ]; then
+            : "${GCP_SETUP_KEY:?first run: put a setup key in the globus-gcp Secret}"
+            rm -rf .globusonline
+            env -u LD_PRELOAD gcp/globusconnectpersonal -setup --setup-key "$GCP_SETUP_KEY"
+            touch .gcp-setup-done
+          fi
+          # Test mode: copy a few S3 objects into /data/test (TEST_KEYS = bucket/key ...)
+          if [ -n "${TEST_KEYS:-}" ]; then
+            mkdir -p /data/test
+            python3 - <<'EOF'
+          import os
+          from osgeo import gdal
+          for key in os.environ["TEST_KEYS"].split():
+              dst = "/data/test/" + key.rsplit("/", 1)[1]
+              if not os.path.exists(dst):
+                  assert gdal.CopyFile("/vsis3/" + key, dst) == 0, key
+              print("test file", dst, os.path.getsize(dst), flush=True)
+          EOF
+          fi
+          echo "starting GCP; /data is read-only to Globus"
+          exec env -u LD_PRELOAD gcp/globusconnectpersonal -start -restrict-paths r/data
+        env:
+        - {name: TEST_KEYS, value: "${TEST_KEYS}"}
+        - {name: AWS_S3_ENDPOINT, value: rook-ceph-rgw-easts3.rook-east}   # in-cluster S3, http
+        - {name: AWS_HTTPS, value: "NO"}
+        - {name: AWS_VIRTUAL_HOSTING, value: "FALSE"}
+        envFrom:
+        - secretRef: {name: hirise-s3}
+        - secretRef: {name: globus-gcp, optional: true}   # GCP_SETUP_KEY, first run only
+        resources:
+          requests: {cpu: "2", memory: 2Gi, ephemeral-storage: 5Gi}
+          limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 5Gi}
+        volumeMounts:
+        - {name: home, mountPath: /home/gcp}
+        - {name: data, mountPath: /data}
+      volumes:
+      - name: home
+        persistentVolumeClaim: {claimName: globus-home}
+      - name: data
+        ${DATA_VOLUME}

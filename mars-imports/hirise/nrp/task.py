@@ -3,6 +3,8 @@
 Environment (set by nrp/job.yaml):
   JOB_COMPLETION_INDEX  set by Kubernetes for Indexed Jobs
   INDEX_OFFSET          added to it, so one Job can cover any slice of the v1 list (default 0)
+  TODO_KEY              instead: S3 key (under the bucket) of a DTM id list frozen by
+                        nrp/todo.py; the pod runs line JOB_COMPLETION_INDEX of it
   S3_BUCKET             bucket for all outputs
   KEEP_COGS             1 = also upload the full-precision COGs (rover sites, tests)
   HIRISE_WORK           scratch dir (an emptyDir volume)
@@ -20,6 +22,7 @@ exit 1 on errors such as network failures, so the Job retries the index.
 
 import json
 import os
+import resource
 import shutil
 import sys
 import time
@@ -33,9 +36,38 @@ import s3  # noqa: E402
 from osgeo import gdal  # noqa: E402
 
 
+def cgroup() -> dict:
+    """Container totals from cgroup v2 (what Kubernetes enforces), where readable."""
+    out = {}
+    try:
+        for line in open("/sys/fs/cgroup/cpu.stat"):
+            k, v = line.split()
+            if k == "usage_usec":
+                out["cpu_s"] = int(v) / 1e6
+        out["mem_peak_bytes"] = int(open("/sys/fs/cgroup/memory.peak").read())
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def resources(t_start: float, cg0: dict) -> dict:
+    """CPU and memory use for the run summary (nrp/report.py) and NRP's usage rules."""
+    wall = time.time() - t_start
+    me, kids = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
+    cg = cgroup()
+    cpu = cg["cpu_s"] - cg0.get("cpu_s", 0) if "cpu_s" in cg else \
+        me.ru_utime + me.ru_stime + kids.ru_utime + kids.ru_stime
+    return {"wall_s": round(wall, 1), "cpu_s": round(cpu, 1), "mean_cores": round(cpu / wall, 2),
+            "cpu_request": P.THREADS, "peak_rss_bytes": max(me.ru_maxrss, kids.ru_maxrss) * 1024,
+            "cgroup_mem_peak_bytes": cg.get("mem_peak_bytes"),
+            "source": "cgroup" if "cpu_s" in cg else "rusage"}
+
+
 def main() -> int:
+    t_start, cg0 = time.time(), cgroup()
     bucket = os.environ["S3_BUCKET"]
     index = int(os.environ["JOB_COMPLETION_INDEX"]) + int(os.environ.get("INDEX_OFFSET", 0))
+    todo_key = os.environ.get("TODO_KEY", "")
     keep_cogs = os.environ.get("KEEP_COGS") == "1"
     work = Path(os.environ.get("HIRISE_WORK", "/work"))
     s3.configure(inside=os.environ.get("S3_INSIDE", "1") == "1")
@@ -44,7 +76,12 @@ def main() -> int:
     gdal.SetConfigOption("GDAL_NUM_THREADS", str(P.THREADS))
     P.configure_gdal(gdal)
 
-    row = P.find_row(P.DEFAULT_INVENTORY, index=index)
+    if todo_key:
+        s3.get(f"{bucket}/{todo_key}", work / "todo.txt")
+        ids = (work / "todo.txt").read_text().split()
+        row = P.find_row(P.DEFAULT_INVENTORY, dtm_id=ids[index])
+    else:
+        row = P.find_row(P.DEFAULT_INVENTORY, index=index)
     dtm_id = row["dtm_id"]
     prefix = f"{bucket}/hirise"
     print(f"index {index}: {dtm_id}, {P.THREADS} threads", flush=True)
@@ -70,6 +107,7 @@ def main() -> int:
     sc = work / "cog" / dtm_id / f"{dtm_id}.json"
     side["upload"] = {"bytes": sent, "seconds": round(time.time() - t0, 1), "cogs_kept": keep_cogs,
                       "node": os.environ.get("NODE_NAME", "")}
+    side["resources"] = resources(t_start, cg0)
     sc.write_text(json.dumps(side, indent=1))
     s3.put(sc, f"{prefix}/sidecar/{dtm_id}.json")
     s3.put(sc, f"{prefix}/done/{dtm_id}.json")

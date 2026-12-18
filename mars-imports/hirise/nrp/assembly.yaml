@@ -1,7 +1,9 @@
 # Assembly Job: one pod that adds per-DTM tile packages from S3 into the global MRFs on the
 # hirise-assembly PVC (nrp/pvc.yaml). Fill the ${...} with nrp/assemble.sh.
 # Runs to completion and exits (no waiting): rerun it to pick up newly finished DTMs.
-# FINAL=1 also runs resolve, overviews and can, once every DTM is added.
+# MODE (nrp/assemble_task.py): add | final (+ resolve, overviews, can, publish to the
+# Globus share) | restore (pull MRFs and state back from the share, for update runs).
+# final and restore get a Globus Connect Personal sidecar (nrp/gcp_sidecar.yaml).
 # Sizing: `add` is one process (I/O bound); `overviews` uses ASSEMBLY_WORKERS processes.
 apiVersion: batch/v1
 kind: Job
@@ -22,6 +24,7 @@ spec:
             nodeSelectorTerms:
             - matchExpressions:
               - {key: topology.kubernetes.io/region, operator: In, values: [us-east]}
+${INIT_CONTAINERS}
       containers:
       - name: assemble
         image: ghcr.io/osgeo/gdal:ubuntu-small-3.13.4   # same as nrp/job.yaml
@@ -48,13 +51,15 @@ spec:
           exec python3 mars-imports/hirise/nrp/assemble_task.py
         env:
         - {name: S3_BUCKET, value: "${S3_BUCKET}"}
-        - {name: FINAL, value: "${FINAL}"}
+        - {name: MODE, value: "${MODE}"}
         - {name: HIRISE_WORK, value: /data/hirise}        # MRFs in /data/hirise/mrf
         - {name: MRF_BIN, value: /tmp/mars-imports/bin}   # `can`, packed by nrp/pack.py
         - {name: ASSEMBLY_WORKERS, value: "4"}            # = the CPU limit (affinity shows the whole node)
         - {name: GDAL_CACHEMAX, value: "512"}
         envFrom:
         - secretRef: {name: hirise-s3}
+        - secretRef: {name: globus-gcp, optional: true}        # GCP_ENDPOINT_ID
+        - secretRef: {name: globus-transfer, optional: true}   # service account (final, restore)
         resources:
           requests: {cpu: "4", memory: 8Gi, ephemeral-storage: 10Gi}
           limits: {cpu: "4", memory: 8Gi, ephemeral-storage: 10Gi}
@@ -63,3 +68,4 @@ spec:
       volumes:
       - name: data
         persistentVolumeClaim: {claimName: hirise-assembly}
+${GCP_VOLUME}

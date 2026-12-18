@@ -87,34 +87,106 @@ GDAL 3.4.1 doesn't ship `mrf_apps`. `can` is in
 
 ### NRP
 
-[nrp/](nrp/) runs the per-DTM step as one Indexed Job (namespace `amnh-openspace-hub`):
+[nrp/](nrp/) runs the per-DTM step as one Indexed Job (namespace `amnh-openspace-hub`),
+assembles on a PVC and publishes to the Globus share. First run:
 
 ```
-AWS_PROFILE=nrp S3_BUCKET=... python3 nrp/pack.py        # code + inventory.csv -> S3
+AWS_PROFILE=nrp S3_BUCKET=... /usr/bin/python3 nrp/pack.py   # code + inventory.csv -> S3
 S3_BUCKET=... nrp/submit.sh hirise-test 408 1 1 1        # one pod: v1 index 408, keep COGs
-S3_BUCKET=... nrp/submit.sh hirise-v1 0 1203 10          # the whole v1 list, 10 at a time
+S3_BUCKET=... nrp/submit.sh hirise-v1 0 1203 20          # the whole v1 list, 20 at a time
 kubectl apply -n amnh-openspace-hub -f nrp/pvc.yaml      # 1 TiB rook-ceph-block-east, once
 S3_BUCKET=... nrp/assemble.sh hirise-asm-1               # add finished DTMs (rerun any time)
-S3_BUCKET=... nrp/assemble.sh hirise-asm-final final     # last pass: + resolve, overviews, can
+S3_BUCKET=... nrp/assemble.sh hirise-asm-final final     # + resolve, overviews, can, publish
+# test the layers from the share in OpenSpace, then free NRP:
+S3_BUCKET=... CONFIRM=yes nrp/cleanup.sh
+```
+
+Updates (new DTM releases), after a cleanup:
+
+```
+/usr/bin/python3 inventory/build_inventory.py               # refresh data/inventory.csv
+AWS_PROFILE=nrp S3_BUCKET=... /usr/bin/python3 nrp/pack.py
+kubectl apply -n amnh-openspace-hub -f nrp/pvc.yaml      # fresh PVC
+# new GCP endpoint for the pods (see Globus below), then:
+S3_BUCKET=... nrp/assemble.sh hirise-restore restore     # pull MRFs + state, write todo.txt
+S3_BUCKET=... nrp/submit.sh hirise-upd-1 todo            # only the DTMs not in the MRFs
+S3_BUCKET=... nrp/assemble.sh hirise-upd-final final     # add, resolve, overviews, publish
+S3_BUCKET=... CONFIRM=yes nrp/cleanup.sh
 ```
 
 Pods use `ghcr.io/osgeo/gdal:ubuntu-small-3.13.4` (pinned: `-latest` pulled a 3.14 beta), fetch the code tarball, run
 `nrp/task.py` and upload tile packages and sidecars to the S3 East pool
 (`s3://$S3_BUCKET/hirise/`, layout in `nrp/task.py`). Credentials: the `hirise-s3` Secret
 (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) in pods, `~/.aws/credentials` locally.
+In WSL run the Python helpers with `/usr/bin/python3` (the pyenv Python has no GDAL).
 Sizing from `qa/profile_job.py`: 2 CPU / 8 GiB / 30 GiB scratch, requests = limits (the
-largest DTM peaked at 7.7 GB RSS, 23 min). Parallelism 10: NRP allows us 20-50, but every
-pod downloads from the HiRISE PDS server.
+largest DTM peaked at 7.7 GB RSS, 23 min). On NRP (2026-12-17) the largest v1 DTM,
+DTEEC_007951 (1.16 GB ortho, 48k x 113k px), peaked at ~7.0 GiB (30 s samples) and 9.7 GB
+of scratch: 8 GiB stays for every DTM; rerun any OOM-killed one at 12 GiB. Node speed
+varies a lot: that DTM took 77 min on k8s-haosu-03 (ortho warp 4,102 s), while
+DTEEC_032206 took 450 s on pas.ashb and 246 s on ry-gpu-08. Pods record CPU and peak
+memory (cgroup) in their sidecar; `nrp/report.py JOB` summarizes a Job against NRP's rules. Parallelism: 10 for tests and the pilot, 20 for
+the full run (raise to ~30 with `kubectl patch` if PDS download times hold). NRP allows us
+20-50; the limit is for the HiRISE PDS server, which every pod downloads from.
 
 Assembly is one Job (`nrp/assembly.yaml`, 4 CPU / 8 GiB, pinned to us-east nodes) running
 `nrp/assemble_task.py` on the `hirise-assembly` PVC (`nrp/pvc.yaml`; NRP approved 1 TB on
 `rook-ceph-block-east`, which is xfs and expandable). Each pass downloads the packages of
 every DTM with a `done/` marker that is not yet added, adds them one DTM at a time and
 deletes the local copy, so the PVC holds only the MRFs. Run it while per-DTM Jobs are going
-or after; the `final` pass (resolve, overviews, can) runs once, because overviews append new
-page copies each time. The canned `.ix` files then go to the Globus share (not yet set up).
+or after; the `final` pass (resolve, overviews, can, publish) runs once per campaign,
+because overviews append new page copies each time. Every pass also writes
+`s3://.../hirise/todo.txt`: the v1 DTMs that are neither added nor done nor failed.
+`nrp/submit.sh NAME todo` freezes a copy (`nrp/todo.py`) and runs exactly those.
+
+#### Globus
+
+Share "AMNH OpenSpace Mirror" (guest collection 802c32e2-5831-11ea-971b-021304b0cca7):
+
+| folder | contents |
+|---|---|
+| `/Mars/HiRISE-LS-V2/` | `HiRISE_Ortho.mrf`, `.ppg`, `.ix` (served) |
+| `/Mars/HiRISE-LS-DEM-V2/` | `HiRISE_DEM.mrf`, `.lrc`, `.ix` (served) |
+| `/Mars/HiRISE-assembly-state/` | `assembly.sqlite`, `pieces/`, `published.json` (for updates) |
+
+Only the header, the data file and the canned `.ix` cross: Globus does not keep sparse
+files, and `can -u` rebuilds the full `.idx` on restore (byte-identical, sparse).
+`final` and `restore` runs get a Globus Connect Personal sidecar (`nrp/gcp_sidecar.yaml`,
+native sidecar, uid 1000, without the image's `LD_PRELOAD`), so the single-attach PVC is
+never handed between pods. The transfers are submitted by `nrp/globus_api.py` (standard
+library only) as a **Globus service account** of the user's: Secret `globus-transfer`
+(`GLOBUS_CLIENT_ID`, `GLOBUS_CLIENT_SECRET`). It owns the pods' GCP endpoint and has rw
+permission on the three folders above only; no user credentials go to NRP.
+`nrp/globus_svc.sh` runs globus-cli as that account (credentials read from the Secret).
+Publish sends everything as `*.new`, then swaps per layer data file, `.ix`, header: the
+data file is append-only, so the old `.ix` stays valid against the new data file and the
+served layer is never inconsistent. `published.json` goes last.
+
+Setup, once per campaign (a new GCP endpoint each time; cleanup deletes the old one):
+
+```
+nrp/globus_svc.sh gcp create mapped hirise-nrp-svc      # prints the endpoint id and a setup key
+kubectl -n amnh-openspace-hub create secret generic globus-gcp \
+  --from-literal=GCP_ENDPOINT_ID=... --from-literal=GCP_SETUP_KEY=...
+```
+
+Once ever: the service account (app.globus.org, Settings > Developers, "Service Account"),
+its Secret `globus-transfer`, and rw permissions on the three share folders for
+`<client id>@clients.auth.globus.org`.
+
+`nrp/globus.sh NAME test` starts a standalone GCP pod serving two test COGs. Test
+2026-12-17 (user's own endpoint, 517 MB): checksums verified, 0 faults, ~100 MB/s
+including task setup. At that rate the full set (~700 GB ortho + ~55 GB DEM) takes ~2 h.
 
 ### Findings
+
+- **LERC nodata depends on the GDAL version.** The DEM pages are LERC2 written through a
+  one-page MRF. GDAL 3.4 puts pixels equal to NoData 0 into LERC's validity mask and
+  ignores NaN; GDAL 3.13 (the pod image) does the opposite, so the first NRP builds had no
+  mask: nodata decoded as ~0 m and DTM edges became walls in OpenSpace (2026-12-17,
+  DTEEC_007951). `tiles.encode` now checks the valid count in each page's LERC2 header and
+  falls back to NaN, `tiles.decode` maps masked pixels to 0 whatever the reader fills them
+  with, and `check_mrf` fails on COG nodata that decodes as ~0 m (`nodata_near0_px`).
 
 - **Pixel convention.** `SAMPLE/LINE_PROJECTION_OFFSET` are 1-based pixel-center
   coordinates: ulx = (0.5 − S)·s, uly = (L − 0.5)·s. RED_A and RED_C orthos of the same

@@ -18,6 +18,12 @@ Page formats (both nodata 0):
          max error DEM_MAX_ERROR. LERC keeps a validity mask, so nodata decodes as exactly
          0; a real height within NEAR_ZERO of 0 m could also decode to 0, so it is stored
          as +-NEAR_ZERO (the Float32 twin of the old Int16 "real 0 m -> 1 m" rule).
+         GDAL versions disagree on how to get the mask written: 3.4 masks pixels equal to
+         NoData 0 and ignores NaN; 3.13 ignores NoData 0 (every pixel "valid", nodata
+         stored as ~0 m: walls at DTM edges) and masks NaN. encode() checks the valid
+         count in the LERC2 header and falls back to NaN, so either version writes the
+         same masked blob, and raises if neither does. decode() maps masked pixels to 0
+         whatever the reading GDAL fills them with (0, NaN or -1e10).
          Chosen over 16-bit PNG for precision: PNG holds integers only, so the DEM was
          rounded to whole meters, while HiRISE DTMs are good to well under a meter.
   ortho  Byte, 8-bit grayscale PNG; real zeros were already nudged to 1 in the COG
@@ -63,23 +69,45 @@ def _read_vsimem(path: str) -> bytes:
     return bytes(data)
 
 
+def lerc_valid(blob: bytes) -> int:
+    """numValidPixel from a LERC2 header (versions 2 and 3+, which adds a checksum)."""
+    if blob[:6] != b"Lerc2 ":
+        raise ValueError("not a LERC2 blob")
+    version = int.from_bytes(blob[6:10], "little")
+    at = 10 + (4 if version >= 3 else 0) + 8  # after the checksum, nRows and nCols
+    return int.from_bytes(blob[at:at + 4], "little", signed=True)
+
+
+def _encode_lerc(a: np.ndarray, ndv: float) -> bytes:
+    # a one-page MRF in memory: its data file is exactly one raw LERC2 page
+    base = f"/vsimem/enc_{uuid.uuid4().hex}"
+    ds = gdal.GetDriverByName("MRF").Create(base + ".mrf", a.shape[1], a.shape[0], 1,
+                                            gdal.GDT_Float32, LERC_OPTS)
+    b = ds.GetRasterBand(1)
+    b.SetNoDataValue(ndv)
+    b.WriteArray(a)
+    ds = None
+    try:
+        return _read_vsimem(base + ".lrc")
+    finally:
+        for ext in (".mrf", ".lrc", ".idx", ".mrf.aux.xml"):
+            if gdal.VSIStatL(base + ext) is not None:
+                gdal.Unlink(base + ext)
+
+
 def encode(a: np.ndarray, kind: str) -> bytes:
     """One 512 x 512 page -> LERC2 (dem) or PNG (ortho) bytes."""
     if kind == "dem":
-        # a one-page MRF in memory: its data file is exactly one raw LERC2 page
-        base = f"/vsimem/enc_{uuid.uuid4().hex}"
-        ds = gdal.GetDriverByName("MRF").Create(base + ".mrf", a.shape[1], a.shape[0], 1,
-                                                gdal.GDT_Float32, LERC_OPTS)
-        b = ds.GetRasterBand(1)
-        b.SetNoDataValue(0)  # pixels equal to it go into the LERC mask
-        b.WriteArray(a.astype(np.float32))
-        ds = None
-        try:
-            return _read_vsimem(base + ".lrc")
-        finally:
-            for ext in (".mrf", ".lrc", ".idx", ".mrf.aux.xml"):
-                if gdal.VSIStatL(base + ext) is not None:
-                    gdal.Unlink(base + ext)
+        a = a.astype(np.float32)
+        nodata = a == 0
+        want = int(a.size - nodata.sum())
+        blob = _encode_lerc(a, 0)              # GDAL 3.4: pixels equal to 0 are masked
+        if lerc_valid(blob) != want:           # GDAL 3.13: only NaN is masked
+            blob = _encode_lerc(np.where(nodata, np.float32(np.nan), a), float("nan"))
+        if lerc_valid(blob) != want:
+            raise RuntimeError(f"LERC mask not written: {lerc_valid(blob)} valid pixels, want {want} "
+                               f"(GDAL {gdal.__version__})")
+        return blob
     mem = gdal.GetDriverByName("MEM").Create("", a.shape[1], a.shape[0], 1, gdal.GDT_Byte)
     mem.GetRasterBand(1).WriteArray(a.astype(np.uint8))
     path = f"/vsimem/enc_{uuid.uuid4().hex}.png"
@@ -99,7 +127,13 @@ def decode(data: bytes, kind: str) -> np.ndarray:
         ds = None
     finally:
         gdal.Unlink(path)
-    return a.astype(DTYPES[kind], copy=False)
+    a = a.astype(DTYPES[kind], copy=False)
+    if kind == "dem":  # masked pixels: 0, NaN or a -1e10 fill depending on the GDAL version
+        bad = ~np.isfinite(a) | (np.abs(a) > 1e6)
+        if bad.any():
+            a = a.copy()
+            a[bad] = 0
+    return a
 
 
 def dem_values(s: np.ndarray, valid: np.ndarray = None) -> np.ndarray:

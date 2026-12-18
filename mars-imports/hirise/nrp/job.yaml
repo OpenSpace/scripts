@@ -1,5 +1,6 @@
 # Per-DTM Indexed Job. Fill the ${...} with nrp/submit.sh, which pipes this to kubectl.
-# One pod per DTM: index = JOB_COMPLETION_INDEX + INDEX_OFFSET into the v1 job list.
+# One pod per DTM: index = JOB_COMPLETION_INDEX + INDEX_OFFSET into the v1 job list, or into
+# the frozen todo list at TODO_KEY (nrp/submit.sh NAME todo).
 # Sizing from qa/profile_job.py: largest DTM peaks at 7.7 GB RSS, mean CPU ~0.85-1 core.
 # NRP rules: limits = requests for large runs; CPU use 20-200 %, RAM 20-150 % of request.
 apiVersion: batch/v1
@@ -46,6 +47,7 @@ spec:
         env:
         - {name: S3_BUCKET, value: "${S3_BUCKET}"}
         - {name: INDEX_OFFSET, value: "${INDEX_OFFSET}"}
+        - {name: TODO_KEY, value: "${TODO_KEY}"}
         - {name: KEEP_COGS, value: "${KEEP_COGS}"}
         - {name: HIRISE_WORK, value: /work}
         - {name: HIRISE_THREADS, value: "2"}

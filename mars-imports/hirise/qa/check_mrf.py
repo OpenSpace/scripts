@@ -4,7 +4,8 @@
 
 For each DTM:
   dem_roundtrip   MRF base level within tiles.DEM_MAX_ERROR of the COG wherever the COG has
-                  data (LERC), after the near-0 m nudge; no data lost, no nodata filled
+                  data (LERC), after the near-0 m nudge; no data lost, and no COG nodata
+                  decoding as ~0 m (nodata_near0_px: a LERC page written without its mask)
   ortho_roundtrip MRF base level == COG (PNG is lossless), nodata included, on edge blocks
   ortho_error     error on valid pixels (mean abs, 99th percentile); must be 0
   overviews       each overview level has data over the DTM
@@ -54,7 +55,7 @@ def compare_base(dtm_id: str, kind: str, max_blocks: int = 400) -> dict:
     mb = m.GetRasterBand(1)
     w, h = src.RasterXSize, src.RasterYSize
     out = {"blocks": 0, "edge_blocks": 0, "data_lost_px": 0, "nodata_filled_px": 0,
-           "mismatch_px": 0, "abs_err": []}
+           "nodata_near0_px": 0, "mismatch_px": 0, "abs_err": []}
     rng = np.random.default_rng(0)
     coords = [(bx, by) for by in range(h // TILE) for bx in range(w // TILE)]
     rng.shuffle(coords)
@@ -68,6 +69,8 @@ def compare_base(dtm_id: str, kind: str, max_blocks: int = 400) -> dict:
         out["edge_blocks"] += int(not v.all())
         out["data_lost_px"] += int((v & (t == 0)).sum())
         out["nodata_filled_px"] += int((~v & (t != 0)).sum())  # only meaningful if nothing else is there
+        if kind == "dem":  # a lost LERC mask: nodata decodes as ~0 m (overlapping DTMs never do)
+            out["nodata_near0_px"] += int((~v & (t != 0) & (np.abs(t) < 1.0)).sum())
         if kind == "dem":
             e = np.abs(t[v].astype(np.float64) - dem_values(s)[v])
             out["mismatch_px"] += int((e > DEM_MAX_ERROR + 1e-3).sum())  # Float32 spacing at ~8 km is ~0.5 mm
@@ -179,7 +182,7 @@ def main() -> int:
         for kind in ("dem", "ortho"):
             r = compare_base(dtm_id, kind)
             ov = overview_coverage(dtm_id, kind)
-            bad = (r["data_lost_px"] or r["mismatch_px"] or min(ov) == 0
+            bad = (r["data_lost_px"] or r["mismatch_px"] or r["nodata_near0_px"] or min(ov) == 0
                    or (kind == "ortho" and r.get("max_abs_err")))
             ok &= not bad
             print(f"  {kind:5s} base {r}  overview data fraction {ov}  {'FAIL' if bad else 'ok'}")
