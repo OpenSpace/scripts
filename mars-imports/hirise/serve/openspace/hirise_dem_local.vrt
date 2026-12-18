@@ -1,0 +1,18 @@
+<!-- Presents the Float32 DEM to OpenSpace as Int16 (whole meters, like ESRI's HiRISE DEM).
+     OpenSpace 0.22 mishandles no data in Float32 height tiles: the area around each DTM
+     rose to ~0 m as a plateau with walls. The same data as Int16 renders cleanly
+     (A/B tested 2026-12-18 at DTEEC_009610). No data stays 0. -->
+<VRTDataset rasterXSize="20971520" rasterYSize="10485760">
+  <SRS>GEOGCS["GCS_Mars_2000_Sphere",DATUM["D_Mars_2000_Sphere",SPHEROID["Mars_2000_Sphere_IAU_IAG",3396190,0]],PRIMEM["Reference_Meridian",0],UNIT["Degree",0.0174532925199433]]</SRS>
+  <GeoTransform> -180, 1.71661376953125e-05, 0, 90, 0, -1.71661376953125e-05</GeoTransform>
+  <VRTRasterBand dataType="Int16" band="1">
+    <NoDataValue>0</NoDataValue>
+    <SimpleSource>
+      <SourceFilename relativeToVRT="1">hirise_dem_local.wms</SourceFilename>
+      <SourceBand>1</SourceBand>
+      <SourceProperties RasterXSize="20971520" RasterYSize="10485760" DataType="Float32" BlockXSize="512" BlockYSize="512" />
+      <SrcRect xOff="0" yOff="0" xSize="20971520" ySize="10485760" />
+      <DstRect xOff="0" yOff="0" xSize="20971520" ySize="10485760" />
+    </SimpleSource>
+  </VRTRasterBand>
+</VRTDataset>

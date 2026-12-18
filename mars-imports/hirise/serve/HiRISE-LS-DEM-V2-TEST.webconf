@@ -1,0 +1,8 @@
+RegExp .*/tile/.*
+Size 20971520 10485760 1 1
+PageSize 512 512 1 1
+DataFile /openspace_data/Mars/HiRISE-LS-DEM-V2-TEST/HiRISE_DEM.lrc
+IndexFile /openspace_data/Mars/HiRISE-LS-DEM-V2-TEST/HiRISE_DEM.ix
+CannedIndex On
+SkippedLevels 1
+EmptyTile 62 0 /usr/lib64/httpd/webconf/Mars/empty_dem_512_f32.lrc

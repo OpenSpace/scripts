@@ -17,9 +17,9 @@ local Dem = {
   Name = "HiRISE mosaic DEM (local test)",
   Enabled = asset.enabled,
   ZIndex = 51,
-  FilePath = asset.resource("hirise_dem_local.wms"),
+  FilePath = asset.resource("hirise_dem_local.vrt"),
   TilePixelSize = 129,
-  Description = "mars-imports HiRISE DEM mosaic, Float32 m, LERC MRF served from http://localhost/Mars"
+  Description = "mars-imports HiRISE DEM mosaic, Float32 LERC MRF (read as Int16 m via VRT) served from http://localhost/Mars"
 }
 
 asset.onInitialize(function()
